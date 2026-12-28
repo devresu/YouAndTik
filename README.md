@@ -4,7 +4,7 @@ Turn **Claude Code**, **Claude Desktop**, and **Google Antigravity** into a comp
 
 Ships as:
 - **Universal AI Skill & Plugin** (compatible with **Claude Code** via `.claude-plugin/` + `skills/youandtik/SKILL.md` and **Google Antigravity** via `plugin.json` + `skills/youandtik/SKILL.md`).
-- **37-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
+- **38-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
 - **Monochrome Tauri v2 Desktop App** with **2 clean tabs**: **Console** (live SSE tool log, self-test, copyable agent configs) and **Management** (click **YouTube** or **TikTok** to sign straight into your account via your default browser — no OAuth API keys required).
 
 ---
@@ -47,10 +47,10 @@ Every animation below was **generated directly by YouAndTik's own MCP tools** �
 
 ```mermaid
 flowchart LR
-  A["Claude Code / Claude Desktop / Antigravity"] -- "MCP (stdio JSON-RPC)" --> B["YouAndTik MCP Server (37 tools)"]
+  A["Claude Code / Claude Desktop / Antigravity"] -- "MCP (stdio JSON-RPC)" --> B["YouAndTik MCP Server (38 tools)"]
   B --> C["Recorder (FFmpeg gdigrab + dshow)"]
   B --> D["Audio Studio (edge-tts + WAV Synth + Mixer)"]
-  B --> E["VFX Engine + Custom FX Library (Chromium Alpha + WebGL)"]
+  B --> E["VFX Engine + 3D Studio (Babylon.js + Blender)"]
   B --> F["Timeline Editor (FFmpeg + libass)"]
   B --> G["Publisher (Saved Browser Session or OAuth API)"]
   B -. "events.jsonl" .-> H["Local Authenticated Bridge (127.0.0.1:47321)"]
@@ -58,7 +58,7 @@ flowchart LR
   I -- "Manage Accounts & Sign-In" --> G
 ```
 
-1. **AI agents talk over stdio MCP** (`mcp-server/dist/index.js`) using 37 real, strongly typed tools. Zero stdout pollution — every action logs cleanly to `%APPDATA%\YouAndTik\events.jsonl`.
+1. **AI agents talk over stdio MCP** (`mcp-server/dist/index.js`) using 38 real, strongly typed tools. Zero stdout pollution — every action logs cleanly to `%APPDATA%\YouAndTik\events.jsonl`.
 2. **The Desktop App** (Tauri v2 + React) spawns a per-session Bearer-authenticated local bridge that streams those events live over SSE into the **Console** tab so you can watch every render, recording, caption pass, and upload in real time.
 3. **No API keys needed to connect accounts:** in **Management**, you click **YouTube** or **TikTok** and sign in directly using your **default Chromium browser** (e.g., Helium, Chrome, Brave, Vivaldi, Edge) inside an isolated profile folder (`%APPDATA%\YouAndTik\profiles\<accountId>`). Your password is never seen by YouAndTik; only the isolated browser session is stored locally (and deleted if you disconnect). Optional OAuth API mode (`YOUTUBE_CLIENT_ID` / `TIKTOK_CLIENT_KEY` in `.env`) is tucked inside a collapsed *Advanced* drawer for power users.
 
@@ -77,13 +77,13 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 | **Long Footage Scanner** | Streaming FFmpeg 4kHz PCM + `-skip_frame nokey` | `scan_long_footage` chews through **hours of gameplay/VOD/podcast footage in seconds/minutes**, ranks hype reactions & action cuts, creates one stamped contact sheet PNG, and exports lossless `-c copy` highlight clips. |
 | **Voiceover (Studio Mastered)** | ElevenLabs / OpenAI / Upgraded `edge-tts` + FFmpeg EQ | Auto-uses `ELEVENLABS_API_KEY` or `OPENAI_API_KEY` when configured; otherwise uses native `en-US-BrianNeural` with **natural sentence breath pauses + broadcast EQ/warmth/de-ess/compression mastering** (`studio_broadcast`, `warm_podcast`, `crisp_creator`, `cinematic_trailer`, `raw`). |
 | **Huge SFX Library & Music** | 45 Offline Presets + `search_sfx` | 45 built-in copyright-free stereo WAV SFX (incl. `vine_boom`, `airhorn`, `record_scratch`, `dramatic_dun`, `sad_trombone`, `boing`, `bonk`, `explosion`, `splash`, etc.) + 7 music styles, **plus `search_sfx`** (local `sfx_library`, Freesound 600k+, and free zero-key Openverse Audio!). |
-| **Reaction Emojis, Stickers & Images** | `search_media` + `save_reaction_asset` + Cutout | Find/download transparent OpenMoji reaction stickers (`goofy`, `freaky`, `skull`, `shocked`, `clown`, etc.), Openverse CC images, Giphy stickers, or local memes — auto-removes solid backgrounds to transparent PNG and pops them into videos with `pop_in`, `bounce`, or `shake_funny` motion! |
+| **Reaction Emojis, Stickers & Images** | `search_media` + `save_reaction_asset` + Cutout | Find/download transparent Twemoji reaction stickers (`goofy`, `freaky`, `skull`, `shocked`, `clown`, etc.), Openverse CC images, Giphy stickers, or local memes — auto-removes solid backgrounds to transparent PNG and pops them into videos with `pop_in`, `bounce`, or `shake_funny` motion! |
 | **Audio Mixing** | FFmpeg `sidechaincompress` + `loudnorm` | Auto-ducks background music whenever voice speaks, applies denoise/reverb/speed (`atempo` chains for `0.25x`–`4x`), fades, and normalizes loudness to **`-14 LUFS`** (YouTube/TikTok standard). |
 | **Custom VFX, Shaders & Animations** | Default Chromium headless (`playwright-core` + WebGL) | Renders **deterministic alpha-channel `.webm` / `.mov` overlays** (fast multi-threaded VP9 `-row-mt 1 -cpu-used 4`, optional **sub-frame motion blur** `motionBlurSamples: 1..4`) + 4-frame preview sheets: **19 built-in presets**, **raw WebGL GLSL fragment shaders (`custom_shader`)**, **OR `custom_html`** with `window.YTVFX` v2.2 auto-injected (`godRays`, `energyField`, `drawSpherePoints3D`, `drawOrbitalRings3D`, `drawCube3D`, `hudReticle`, `morphBlob`, `animatedCounter`, `glitchSlice`, `chromaticSplit`, `lightningBolt`, `lensFlare`, `kineticText`, `createEmitter`, easings, springs, keyframes, noise/fbm) + **real-time beat reactivity (`audioPath`)**. |
 | **Beat Sync & Multi-Screen** | Pure-Node DSP + FFmpeg `overlay` | `analyze_audio_beats` extracts real 3-band energy (bass/mid/high), BPM, and drop timestamps for `autoBeatSync` punches/flashes/shakes/glitches and reactive VFX; `create_split_screen` builds `side_by_side`, `top_bottom`, `triple_stack`, and `grid_2x2` edits with labels. |
 | **Animated Captions & Exports** | `libass` (`.ass` subtitles) + SRT/VTT | Burns word-synced kinetic captions directly in FFmpeg (`hormozi_pop`, `karaoke_fill`, `neon_glow`, `clean_minimal`, `typewriter`, `comic_slam`, `cinema_sub`), exports `.srt`/`.vtt`/`.ass`, and generates valid YouTube description chapters. |
 | **Overlays, Masks & VFX FX** | FFmpeg `overlay` / `chromakey` / `rgbashift` / `zoompan` | Composites alpha VFX, looped static PNG logos with motion (`slide_in_left`/`right`/`bottom`, `float_bob`), green-screen clips, blend modes (`screen`, `add`, `multiply`, `overlay`), `privacyBlurs` (redact secrets/faces), `spotlights`, 13 color grades, `anamorphicBars` (2.39:1), progress bars, and live audio waveforms. |
-| **3D Models & PBR Textures** | Bundled Three.js (`create_3d_model`) | Offline PBR 3D studio (11 presets, custom multi-part `parts` with lathe/extrude/tube, `.glb`/`.gltf`/`.obj` import, raw `customJs`), **26 materials** (steel, chrome, plastic, clear/frosted glass, water, carbon fiber, gold, titanium, wood, marble, holographic, neon), **18 stackable procedural textures** (condensation droplets, brushed metal, hex grid, frost, rust, circuits), wrapped labels, 9 studio rigs, 7 animations, alpha `.png`/`.webm`/`.mov`, 4-angle QA sheets, and **real `.glb` export**. |
+| **3D Models & PBR Textures** | Bundled Babylon.js 9.40 + Optional Blender (`create_3d_model`, `render_with_blender`) | Offline studio-grade PBR 3D engine powered by **Babylon.js 9.40** (ACES tone mapping, procedural softbox IBL, FXAA, bloom) **plus optional real Blender headless rendering** (`EEVEE` / `CYCLES`, Principled BSDF + Voronoi/Noise/Checker bump nodes, AgX, `.blend`/`.fbx` imports, custom `bpy` scripts). 26 materials, 18 stackable 1024×1024 procedural textures, wrapped labels, 9 studio rigs, 7 animations, alpha `.png`/`.webm`/`.mov`, 4-angle QA sheets, and **real `.glb` export**. |
 | **Custom FX Library (Craft Your Own Tools)** | `%APPDATA%\YouAndTik\effects\*.json` + Chromium/FFmpeg | `craft_effect`, `list_custom_effects`, `render_custom_effect`, and `delete_custom_effect` let the AI **build, validate with a live preview PNG, save, parameterize, and reuse** its own `canvas_vfx`, `glsl_shader`, and `ffmpeg_filter` effects with `{{param}}` / `window.__PARAMS`. |
 | **Visual QA, Thumbnails & Publishing** | FFmpeg `xstack` + Chromium + Studio uploaders | Extracts PNG keyframes + tiled contact sheets, renders `1280x720` thumbnails (`left_bold`, `center_impact`, `split_contrast`, or full `custom_html`), and **uploads custom thumbnails / TikTok covers in both browser sign-in mode and OAuth API mode**. |
 
@@ -95,7 +95,7 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 
 ### 1. Download & Install the App
 1. Go to the **[Releases page](https://github.com/devresu/YouAndTik/releases/latest)**.
-2. Download **`YouAndTik_2.1.0_x64-setup.exe`** and run the installer (bundles the desktop app, FFmpeg, and FFprobe — no extra cloning or `npm install` required; the `v2.1.0` installer predates `v2.3` source additions like the Custom FX Library and browser thumbnail uploads, so build from source below to get all 32 tools).
+2. Download **`YouAndTik_2.1.0_x64-setup.exe`** and run the installer (bundles the desktop app, FFmpeg, and FFprobe — no extra cloning or `npm install` required; the `v2.1.0` installer predates `v3.0.0` source additions including Babylon.js 3D, optional Blender rendering, the Custom FX Library, and browser thumbnail uploads, so build from source below to get all 38 tools).
    - **Prerequisites:** **Node.js 20+** (to run the bundled MCP server) and any **Chromium-based browser** (Chrome, Helium, Brave, Vivaldi, or Edge). Optional: `pip install edge-tts` for neural voiceovers (Windows built-in voices work offline as a fallback).
 
 ### 2. Sign In to YouTube or TikTok (No API Keys Needed)
@@ -258,17 +258,17 @@ npm run tauri dev
 
 ---
 
-- **All Dependencies Included / Checked:** FFmpeg, FFprobe, Three.js (`create_3d_model`), and the SFX/Music synth are bundled offline. The **Console → Deps** panel checks Node.js, Chromium, Python, and `edge-tts` and offers one-click **Install missing** (or run `scripts\install-deps.ps1`).
+- **All Dependencies Included / Checked:** FFmpeg, FFprobe, Babylon.js 9.40 (`create_3d_model`), and the 45-SFX / 7-music synth are bundled offline. The **Console → Deps** panel checks Node.js, Chromium, Python, `edge-tts`, and optional **Blender** (`render_with_blender` / `engine="blender"`), and offers one-click **Install missing** (or run `scripts\install-deps.ps1`).
 - **Auto-Updates:** Checks the latest GitHub Release on startup and prompts to download, SHA-256 verify, and launch the installer when a newer version is available.
 
-## All 37 MCP Tools
+## All 38 MCP Tools
 
 | Category | Tools |
 | --- | --- |
 | **Accounts & System** | `list_connected_accounts`, `get_account_status`, `check_video_tools`, `list_recent_activity` |
 | **Recording & Long-VOD Scanning** | `list_capture_devices`, `record_media`, `scan_long_footage`, `detect_silence`, `extract_frames` |
 | **Voice, SFX & Media Libraries** | `list_voices`, `generate_voiceover`, `generate_audio`, `search_sfx`, `search_media`, `save_reaction_asset`, `mix_audio_tracks`, `extract_audio`, `analyze_audio`, `analyze_audio_beats` |
-| **3D Studio & Textures** | `create_3d_model` |
+| **3D Studio & Blender** | `create_3d_model`, `render_with_blender` |
 | **Custom FX Library** | `craft_effect`, `list_custom_effects`, `render_custom_effect`, `delete_custom_effect` |
 | **VFX, Shaders & Thumbnails** | `create_vfx_animation`, `generate_captions_file`, `export_subtitles`, `generate_chapters`, `create_thumbnail` |
 | **Editing & Inspection** | `edit_video`, `create_split_screen`, `create_video`, `inspect_video` |

@@ -230,7 +230,7 @@ export function App() {
               <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
               {updateResult?.updateAvailable
                 ? `Update ${updateResult.latestTag}`
-                : `v${status?.appVersion || updateResult?.currentVersion || '2.5.0'}`}
+                : `v${status?.appVersion || updateResult?.currentVersion || '3.0.0'}`}
             </button>
             <span className="inline-flex items-center gap-2 rounded-full border border-ink-700 bg-ink-900 px-3 py-1 font-mono text-[11px] text-zinc-300">
               <span

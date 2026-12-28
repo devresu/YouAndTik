@@ -190,7 +190,7 @@ export interface UpdateDownloadState {
 }
 
 export interface DependencyCheck {
-  id: 'ffmpeg' | 'ffprobe' | 'three' | 'sfx_engine' | 'node' | 'chromium' | 'python' | 'edge_tts' | 'vb_cable';
+  id: 'ffmpeg' | 'ffprobe' | 'babylon' | 'blender' | 'sfx_engine' | 'node' | 'chromium' | 'python' | 'edge_tts' | 'vb_cable';
   label: string;
   category: string;
   ok: boolean;

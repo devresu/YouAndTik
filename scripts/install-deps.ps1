@@ -119,6 +119,12 @@ if (-not $chromiumFound) {
 }
 
 # 5. Built-in / bundled runtime confirmation
-Ok "FFmpeg, FFprobe, Three.js 3D engine, and SFX/Music synth are bundled automatically with YouAndTik."
+Ok "FFmpeg, FFprobe, Babylon.js 3D engine, and 45 SFX + 7 Music synth are bundled automatically with YouAndTik."
+$blenderPaths = @(Get-ChildItem "$env:ProgramFiles\Blender Foundation" -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName "blender.exe" } | Where-Object { Test-Path $_ })
+if ($blenderPaths) {
+  Ok "Optional Blender detected ($($blenderPaths[0])) — photoreal EEVEE/Cycles renders enabled!"
+} else {
+  Warn "Optional: install Blender (winget install BlenderFoundation.Blender) for photoreal EEVEE/Cycles 3D renders."
+}
 Write-Host ""
 Write-Host "YouAndTik dependency setup complete." -ForegroundColor Green

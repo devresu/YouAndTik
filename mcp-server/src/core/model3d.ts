@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { detectBlender, renderWithBlender } from './blender.js';
 import { detectChromiumBrowser } from './browser.js';
 import { getStudioSubdir, requireFfmpeg, runCommand, safeFileName } from './media-bin.js';
 import { logEvent } from './store.js';
@@ -141,7 +142,7 @@ export interface ModelPartSpec {
     | 'icosahedron'
     | 'octahedron'
     | 'dodecahedron';
-  size?: [number, number, number]; // box / rounded_box [w,h,d]
+  size?: [number, number, number];
   radius?: number;
   topRadius?: number;
   bottomRadius?: number;
@@ -150,7 +151,7 @@ export interface ModelPartSpec {
   bevel?: number;
   depth?: number;
   radialSegments?: number;
-  points?: Array<[number, number] | [number, number, number]>; // lathe [r,y], extrude [x,y], tube [x,y,z]
+  points?: Array<[number, number] | [number, number, number]>;
   position?: [number, number, number];
   rotationDeg?: [number, number, number];
   scale?: [number, number, number];
@@ -159,15 +160,19 @@ export interface ModelPartSpec {
 }
 
 export interface Create3DModelInput {
+  engine?: 'auto' | 'babylon' | 'blender'; // Choose Babylon.js (fast offline WebGL) or real Blender (EEVEE/Cycles)!
+  renderEngine?: 'EEVEE' | 'CYCLES'; // Used when engine='blender'
+  samples?: number; // Used when engine='blender'
+  blenderScript?: string; // Optional raw bpy Python script when engine='blender'
   preset?: ModelPresetName;
   parts?: ModelPartSpec[];
-  modelPath?: string; // Optional .glb / .gltf / .obj import
-  customJs?: string; // Optional raw Three.js script receiving { THREE, scene, root, makeMaterial, makeLabelTexture, helpers, params }
+  modelPath?: string; // .glb / .gltf / .obj (and .blend/.fbx with Blender!)
+  customJs?: string; // Raw Babylon.js script receiving ctx = { BABYLON, scene, root, makeMaterial, makeLabelTexture, params, accentColor }
   params?: Record<string, string | number | boolean>;
-  material?: MaterialConfig; // Default/global material (applied to presets, parts without override, or imported model when specified)
+  material?: MaterialConfig;
   accentColor?: string;
   label?: LabelDecalConfig;
-  showInternalCore?: boolean; // For water_bottle preset: cutaway translucent body with internal glowing filter core
+  showInternalCore?: boolean;
   lighting?: LightingPresetName;
   animation?: ModelAnimationMode;
   durationSec?: number;
@@ -186,48 +191,53 @@ export interface Create3DModelInput {
 }
 
 export const MATERIAL_PRESETS: Record<MaterialPresetName, Record<string, unknown>> = {
-  brushed_steel: { color: '#9aa7b4', secondaryColor: '#5c6875', metalness: 0.95, roughness: 0.28, bumpScale: 0.03, envMapIntensity: 1.45, defaultFx: ['brushed_linear'] },
-  polished_chrome: { color: '#e6eef5', secondaryColor: '#ffffff', metalness: 1.0, roughness: 0.05, envMapIntensity: 1.85 },
-  matte_obsidian: { color: '#141923', secondaryColor: '#0b0e14', metalness: 0.35, roughness: 0.52, clearcoat: 0.12, envMapIntensity: 1.15, defaultFx: ['noise_grain'] },
-  anodized_aluminum: { color: '#2b4a68', secondaryColor: '#1a2f44', metalness: 0.88, roughness: 0.32, envMapIntensity: 1.35, defaultFx: ['brushed_linear'] },
-  titanium: { color: '#6b7280', secondaryColor: '#3f4652', metalness: 0.92, roughness: 0.34, bumpScale: 0.025, envMapIntensity: 1.4, defaultFx: ['brushed_linear'] },
-  gold: { color: '#f5c451', secondaryColor: '#b7791f', metalness: 1.0, roughness: 0.16, envMapIntensity: 1.65 },
-  copper: { color: '#d07a49', secondaryColor: '#8d4320', metalness: 0.98, roughness: 0.22, envMapIntensity: 1.5 },
-  rose_gold: { color: '#e2a39b', secondaryColor: '#b56e67', metalness: 0.98, roughness: 0.18, envMapIntensity: 1.55 },
-  glossy_plastic: { color: '#00b4d8', secondaryColor: '#0077b6', metalness: 0.04, roughness: 0.14, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.2 },
-  matte_plastic: { color: '#e2e8f0', secondaryColor: '#cbd5e1', metalness: 0.02, roughness: 0.72, bumpScale: 0.012, defaultFx: ['noise_grain'] },
-  soft_touch_silicone: { color: '#1e293b', secondaryColor: '#0f172a', metalness: 0.0, roughness: 0.88, bumpScale: 0.015, defaultFx: ['noise_grain'] },
-  clear_glass: { color: '#e0f7ff', metalness: 0.0, roughness: 0.05, transmission: 0.92, ior: 1.52, thickness: 0.6, opacity: 0.42, envMapIntensity: 1.6 },
-  frosted_glass: { color: '#d8eef8', metalness: 0.0, roughness: 0.42, transmission: 0.72, ior: 1.48, thickness: 0.7, opacity: 0.72, bumpScale: 0.02, defaultFx: ['noise_grain'] },
-  tinted_glass: { color: '#0284c7', metalness: 0.05, roughness: 0.08, transmission: 0.78, ior: 1.52, thickness: 0.8, opacity: 0.58, envMapIntensity: 1.6 },
-  water_liquid: { color: '#00d4ff', metalness: 0.0, roughness: 0.04, transmission: 0.94, ior: 1.333, thickness: 1.1, opacity: 0.72, clearcoat: 1.0, bumpScale: 0.03, defaultFx: ['condensation_droplets'] },
-  ice_crystal: { color: '#b8f2ff', secondaryColor: '#e8fbff', metalness: 0.05, roughness: 0.22, transmission: 0.82, ior: 1.31, thickness: 0.9, opacity: 0.8, bumpScale: 0.06, defaultFx: ['frost_ice'] },
-  carbon_fiber: { color: '#1a1f29', secondaryColor: '#374151', metalness: 0.45, roughness: 0.34, clearcoat: 0.85, clearcoatRoughness: 0.14, bumpScale: 0.06, defaultFx: ['carbon_weave'] },
-  matte_rubber: { color: '#18181b', secondaryColor: '#09090b', metalness: 0.0, roughness: 0.92, bumpScale: 0.04, defaultFx: ['noise_grain'] },
-  leather: { color: '#5c3a21', secondaryColor: '#3b2210', metalness: 0.0, roughness: 0.68, bumpScale: 0.05, defaultFx: ['noise_grain'] },
-  wood_oak: { color: '#9c6b3f', secondaryColor: '#5c381d', metalness: 0.0, roughness: 0.64, bumpScale: 0.045, defaultFx: ['wood_grain'] },
-  concrete: { color: '#8a9198', secondaryColor: '#5f666d', metalness: 0.0, roughness: 0.9, bumpScale: 0.06, defaultFx: ['noise_grain'] },
-  marble: { color: '#f1f5f9', secondaryColor: '#64748b', metalness: 0.02, roughness: 0.18, clearcoat: 0.65, bumpScale: 0.015, defaultFx: ['marble_veins'] },
-  ceramic: { color: '#f8fafc', secondaryColor: '#e2e8f0', metalness: 0.02, roughness: 0.16, clearcoat: 0.95, clearcoatRoughness: 0.08, envMapIntensity: 1.25 },
-  velvet_fabric: { color: '#3b1d5e', secondaryColor: '#220f38', metalness: 0.0, roughness: 0.95, bumpScale: 0.03, defaultFx: ['noise_grain'] },
-  holographic: { color: '#7ceeff', secondaryColor: '#ff4fd8', metalness: 0.82, roughness: 0.12, iridescence: 1.0, clearcoat: 1.0, envMapIntensity: 1.8 },
+  brushed_steel: { color: '#9aa7b4', secondaryColor: '#566370', metalness: 0.96, roughness: 0.24, bumpScale: 0.16, envMapIntensity: 1.55, defaultFx: ['brushed_linear'] },
+  polished_chrome: { color: '#e8f0f7', secondaryColor: '#ffffff', metalness: 1.0, roughness: 0.04, envMapIntensity: 2.0 },
+  matte_obsidian: { color: '#141923', secondaryColor: '#090d14', metalness: 0.35, roughness: 0.44, clearcoat: 0.22, envMapIntensity: 1.25, defaultFx: ['noise_grain'] },
+  anodized_aluminum: { color: '#1e4268', secondaryColor: '#10243a', metalness: 0.90, roughness: 0.28, envMapIntensity: 1.45, defaultFx: ['brushed_linear'] },
+  titanium: { color: '#6b7280', secondaryColor: '#3f4652', metalness: 0.94, roughness: 0.30, bumpScale: 0.14, envMapIntensity: 1.5, defaultFx: ['brushed_linear'] },
+  gold: { color: '#f5c451', secondaryColor: '#b7791f', metalness: 1.0, roughness: 0.14, envMapIntensity: 1.8 },
+  copper: { color: '#d07a49', secondaryColor: '#8d4320', metalness: 0.98, roughness: 0.20, envMapIntensity: 1.65 },
+  rose_gold: { color: '#e2a39b', secondaryColor: '#b56e67', metalness: 0.98, roughness: 0.16, envMapIntensity: 1.7 },
+  glossy_plastic: { color: '#00b4d8', secondaryColor: '#0077b6', metalness: 0.04, roughness: 0.12, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 1.35 },
+  matte_plastic: { color: '#e2e8f0', secondaryColor: '#cbd5e1', metalness: 0.02, roughness: 0.68, bumpScale: 0.08, defaultFx: ['noise_grain'] },
+  soft_touch_silicone: { color: '#1e293b', secondaryColor: '#0f172a', metalness: 0.0, roughness: 0.85, bumpScale: 0.1, defaultFx: ['noise_grain'] },
+  clear_glass: { color: '#d8f6ff', metalness: 0.0, roughness: 0.04, transmission: 0.90, ior: 1.52, opacity: 0.36, envMapIntensity: 1.9 },
+  frosted_glass: { color: '#ccebf8', metalness: 0.0, roughness: 0.38, transmission: 0.72, ior: 1.48, opacity: 0.62, bumpScale: 0.12, defaultFx: ['noise_grain'] },
+  tinted_glass: { color: '#0284c7', metalness: 0.04, roughness: 0.07, transmission: 0.76, ior: 1.52, opacity: 0.44, envMapIntensity: 1.85 },
+  water_liquid: { color: '#00d4ff', metalness: 0.0, roughness: 0.03, transmission: 0.92, ior: 1.333, opacity: 0.66, clearcoat: 1.0, bumpScale: 0.2, defaultFx: ['condensation_droplets'] },
+  ice_crystal: { color: '#b4f0ff', secondaryColor: '#e8fbff', metalness: 0.08, roughness: 0.18, transmission: 0.78, ior: 1.31, opacity: 0.74, bumpScale: 0.25, defaultFx: ['frost_ice'] },
+  carbon_fiber: { color: '#1a1f29', secondaryColor: '#3f4858', metalness: 0.48, roughness: 0.28, clearcoat: 0.9, clearcoatRoughness: 0.1, bumpScale: 0.32, defaultFx: ['carbon_weave'] },
+  matte_rubber: { color: '#18181b', secondaryColor: '#09090b', metalness: 0.0, roughness: 0.90, bumpScale: 0.18, defaultFx: ['noise_grain'] },
+  leather: { color: '#5c3a21', secondaryColor: '#3b2210', metalness: 0.0, roughness: 0.64, bumpScale: 0.26, defaultFx: ['noise_grain'] },
+  wood_oak: { color: '#9c6b3f', secondaryColor: '#5c381d', metalness: 0.0, roughness: 0.60, bumpScale: 0.22, defaultFx: ['wood_grain'] },
+  concrete: { color: '#8a9198', secondaryColor: '#5f666d', metalness: 0.0, roughness: 0.88, bumpScale: 0.3, defaultFx: ['noise_grain'] },
+  marble: { color: '#f1f5f9', secondaryColor: '#64748b', metalness: 0.02, roughness: 0.16, clearcoat: 0.7, bumpScale: 0.1, defaultFx: ['marble_veins'] },
+  ceramic: { color: '#f8fafc', secondaryColor: '#e2e8f0', metalness: 0.02, roughness: 0.14, clearcoat: 0.95, clearcoatRoughness: 0.06, envMapIntensity: 1.35 },
+  velvet_fabric: { color: '#3b1d5e', secondaryColor: '#220f38', metalness: 0.0, roughness: 0.92, bumpScale: 0.15, defaultFx: ['noise_grain'] },
+  holographic: { color: '#7ceeff', secondaryColor: '#ff4fd8', metalness: 0.85, roughness: 0.10, iridescence: 1.0, clearcoat: 1.0, envMapIntensity: 1.9 },
   emissive_neon: { color: '#00f5ff', emissive: '#00e5ff', emissiveIntensity: 2.2, metalness: 0.1, roughness: 0.18, envMapIntensity: 0.8 },
 };
 
-function resolveThreeRoot(): string {
+function resolveBabylonDirs(): { core: string; loaders: string; serializers: string } {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(here, '../../node_modules/three'),
-    path.resolve(process.cwd(), 'mcp-server/node_modules/three'),
-    path.resolve(process.cwd(), 'node_modules/three'),
+  const roots = [
+    path.resolve(here, '../../node_modules'),
+    path.resolve(process.cwd(), 'mcp-server/node_modules'),
+    path.resolve(process.cwd(), 'node_modules'),
   ];
-  for (const c of candidates) {
-    if (fs.existsSync(path.join(c, 'build', 'three.module.js'))) return c;
+  for (const r of roots) {
+    const core = path.join(r, 'babylonjs', 'babylon.js');
+    const loaders = path.join(r, 'babylonjs-loaders', 'babylonjs.loaders.min.js');
+    const serializers = path.join(r, 'babylonjs-serializers', 'babylonjs.serializers.min.js');
+    if (fs.existsSync(core) && fs.existsSync(loaders) && fs.existsSync(serializers)) {
+      return { core, loaders, serializers };
+    }
   }
-  throw new Error('Three.js runtime is missing from mcp-server/node_modules/three. Run `npm --prefix mcp-server install`.');
+  throw new Error('Babylon.js runtime files are missing from mcp-server/node_modules. Run `npm --prefix mcp-server install`.');
 }
 
-function buildModelStudioHtml(configJson: string): string {
+function buildBabylonStudioHtml(configJson: string): string {
   return `<!doctype html>
 <html>
 <head>
@@ -235,832 +245,705 @@ function buildModelStudioHtml(configJson: string): string {
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; }
-  canvas { display: block; width: 100%; height: 100%; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; }
 </style>
-<script type="importmap">
-{
-  "imports": {
-    "three": "/three/build/three.module.js",
-    "three/addons/": "/three/examples/jsm/"
-  }
-}
-</script>
+<script src="/babylon/babylon.js"></script>
+<script src="/babylon/babylonjs.loaders.min.js"></script>
+<script src="/babylon/babylonjs.serializers.min.js"></script>
 </head>
 <body>
-<script type="module">
-import * as THREE from 'three';
-import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
-import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+<canvas id="c"></canvas>
+<script>
+(async () => {
+  const CFG = ${configJson};
+  const MAT_PRESETS = ${JSON.stringify(MATERIAL_PRESETS)};
+  const W = CFG.width;
+  const H = CFG.height;
+  const isTransparent = CFG.outputFormat === 'png_alpha' || CFG.outputFormat === 'webm_alpha' || CFG.outputFormat === 'mov_alpha';
 
-const CFG = ${configJson};
-const MAT_PRESETS = ${JSON.stringify(MATERIAL_PRESETS)};
+  const canvas = document.getElementById('c');
+  canvas.width = W;
+  canvas.height = H;
 
-const W = CFG.width;
-const H = CFG.height;
-const isTransparent = CFG.outputFormat === 'png_alpha' || CFG.outputFormat === 'webm_alpha' || CFG.outputFormat === 'mov_alpha';
+  const engine = new BABYLON.Engine(canvas, true, {
+    alpha: isTransparent,
+    preserveDrawingBuffer: true,
+    stencil: true,
+    antialias: true,
+    powerPreference: 'high-performance',
+  });
+  engine.setHardwareScalingLevel(1);
 
-const renderer = new THREE.WebGLRenderer({
-  antialias: true,
-  alpha: isTransparent,
-  preserveDrawingBuffer: true,
-  powerPreference: 'high-performance',
-});
-renderer.setSize(W, H, false);
-renderer.setPixelRatio(1);
-renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.15;
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-document.body.appendChild(renderer.domElement);
-
-const scene = new THREE.Scene();
-if (!isTransparent && CFG.backgroundColor) {
-  scene.background = new THREE.Color(CFG.backgroundColor);
-}
-
-// Studio PMREM reflection environment (essential for steel, chrome, glass, water, glossy plastic!)
-const pmrem = new THREE.PMREMGenerator(renderer);
-const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-scene.environment = envTex;
-
-// Camera
-const camera = new THREE.PerspectiveCamera(CFG.fov || 38, W / H, 0.05, 100);
-const camDist = CFG.cameraDistance || 5.4;
-const camHeight = CFG.cameraHeight ?? 0.55;
-camera.position.set(0, camHeight, camDist);
-camera.lookAt(0, 0, 0);
-
-// Deterministic RNG
-function rng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-// Lighting rigs
-function applyLighting(preset) {
-  const rigs = {
-    studio_dark: { bg: '#05080f', hemi: [0x99ccff, 0x0b1120, 0.45], key: [0xffffff, 2.8, [4.5, 6.5, 5.5]], fill: [0x60a5fa, 1.1, [-5.0, 2.2, 3.0]], rim: [0x00e5ff, 3.2, [-3.0, 3.5, -5.5]] },
-    studio_bright: { bg: '#f1f5f9', hemi: [0xffffff, 0xcbd5e1, 1.1], key: [0xffffff, 2.6, [5, 7, 6]], fill: [0xe2e8f0, 1.4, [-5, 3, 4]], rim: [0xffffff, 1.8, [-2, 4, -5]] },
-    cyber_neon: { bg: '#070412', hemi: [0x4c1d95, 0x05080f, 0.38], key: [0x00f5ff, 3.4, [4.5, 5.0, 4.5]], fill: [0xff2e97, 2.5, [-5.0, 2.0, 3.5]], rim: [0x7c3aed, 3.0, [0, 4.5, -5.5]] },
-    golden_hour: { bg: '#1a1109', hemi: [0xffddb0, 0x2a1a10, 0.65], key: [0xffb74d, 3.6, [6, 3.8, 4.5]], fill: [0x90caf9, 0.9, [-5, 2.5, 3]], rim: [0xff8a65, 2.8, [-2, 4, -5]] },
-    arctic_ice: { bg: '#031222', hemi: [0xcbeeff, 0x082f49, 0.75], key: [0xe0f7ff, 3.0, [4, 6.5, 5]], fill: [0x38bdf8, 1.8, [-5, 2.5, 3]], rim: [0x00e5ff, 3.4, [0, 3.5, -5.5]] },
-    underwater: { bg: '#021526', hemi: [0x00d4ff, 0x012030, 0.65], key: [0x7ceeff, 2.9, [2, 7.5, 3]], fill: [0x0284c7, 1.6, [-5, 1, 3]], rim: [0x22d3ee, 3.0, [-3, 3, -5]] },
-    dramatic_rim: { bg: '#040406', hemi: [0x334155, 0x020203, 0.25], key: [0xffffff, 1.6, [3, 5, 4]], fill: [0x475569, 0.5, [-4, 1.5, 2]], rim: [0xffffff, 4.5, [-3.5, 4, -5]] },
-    sunset_warm: { bg: '#1a0c16', hemi: [0xffc4a3, 0x1e1b4b, 0.55], key: [0xfb923c, 3.3, [5, 4, 4]], fill: [0xc084fc, 1.7, [-5, 2.5, 3]], rim: [0xf43f5e, 2.8, [-1, 3.5, -5]] },
-    clean_flat: { bg: '#111114', hemi: [0xffffff, 0x444448, 1.35], key: [0xffffff, 1.9, [4, 6, 5]], fill: [0xffffff, 1.1, [-4, 3, 4]], rim: [0xffffff, 1.0, [0, 4, -4]] },
-  };
-  const r = rigs[preset] || rigs.studio_dark;
-  if (!isTransparent && !CFG.backgroundColor) {
-    scene.background = new THREE.Color(r.bg);
+  const scene = new BABYLON.Scene(engine);
+  if (isTransparent) {
+    scene.clearColor = new BABYLON.Color4(0, 0, 0, 0);
+  } else {
+    const bgHex = CFG.backgroundColor || (CFG.lighting === 'studio_bright' ? '#eaf0f6' : CFG.lighting === 'golden_hour' ? '#191009' : '#05080f');
+    const c3 = BABYLON.Color3.FromHexString(bgHex);
+    scene.clearColor = new BABYLON.Color4(c3.r, c3.g, c3.b, 1);
   }
-  scene.add(new THREE.HemisphereLight(r.hemi[0], r.hemi[1], r.hemi[2]));
-  const key = new THREE.DirectionalLight(r.key[0], r.key[1]);
-  key.position.set(...r.key[2]);
-  key.castShadow = true;
-  key.shadow.mapSize.set(1024, 1024);
-  key.shadow.bias = -0.0005;
-  scene.add(key);
-  const fill = new THREE.DirectionalLight(r.fill[0], r.fill[1]);
-  fill.position.set(...r.fill[2]);
-  scene.add(fill);
-  const rim = new THREE.DirectionalLight(r.rim[0], r.rim[1]);
-  rim.position.set(...r.rim[2]);
-  scene.add(rim);
-  // Subtle overhead softbox strip
-  const top = new THREE.PointLight(0xffffff, 1.4, 18);
-  top.position.set(0, 6.5, 2.0);
-  scene.add(top);
-}
-applyLighting(CFG.lighting || 'studio_dark');
 
-// Procedural seamless Canvas PBR texture generator (albedo + bump + roughness + emissive!)
-function generateProceduralMaps(baseColorHex, secondaryHex, accentHex, effects, scale, intensity) {
-  const fxList = (effects || []).filter(e => e && e !== 'none');
-  if (fxList.length === 0) return null;
+  // ACES photographic tone mapping + contrast + subtle bloom via Babylon DefaultRenderingPipeline!
+  scene.imageProcessingConfiguration.toneMappingEnabled = true;
+  scene.imageProcessingConfiguration.toneMappingType = BABYLON.ImageProcessingConfiguration.TONEMAPPING_ACES;
+  scene.imageProcessingConfiguration.exposure = 1.18;
+  scene.imageProcessingConfiguration.contrast = 1.12;
 
-  const S = 512;
-  const colC = document.createElement('canvas'); colC.width = S; colC.height = S;
-  const bmpC = document.createElement('canvas'); bmpC.width = S; bmpC.height = S;
-  const rghC = document.createElement('canvas'); rghC.width = S; rghC.height = S;
-  const emiC = document.createElement('canvas'); emiC.width = S; emiC.height = S;
+  // Deterministic RNG
+  function rng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
 
-  const cCtx = colC.getContext('2d');
-  const bCtx = bmpC.getContext('2d');
-  const rCtx = rghC.getContext('2d');
-  const eCtx = emiC.getContext('2d');
+  // Procedural HDR-style Studio Softbox Environment CubeTexture!
+  // Generates crisp glowing softbox reflection strips on steel, chrome, glass, plastic, and water!
+  function buildStudioEnvironment() {
+    const S = 256;
+    const mkFace = (drawFn) => {
+      const cv = document.createElement('canvas'); cv.width = S; cv.height = S;
+      const cx = cv.getContext('2d');
+      cx.fillStyle = '#080c14'; cx.fillRect(0, 0, S, S);
+      drawFn(cx, S);
+      return cv.toDataURL('image/png');
+    };
+    const isBright = CFG.lighting === 'studio_bright';
+    const isCyber = CFG.lighting === 'cyber_neon';
+    const isWarm = CFG.lighting === 'golden_hour' || CFG.lighting === 'sunset_warm';
+    const accent = CFG.accentColor || '#00e5ff';
 
-  cCtx.fillStyle = baseColorHex || '#888888'; cCtx.fillRect(0, 0, S, S);
-  bCtx.fillStyle = '#808080'; bCtx.fillRect(0, 0, S, S);
-  rCtx.fillStyle = '#808080'; rCtx.fillRect(0, 0, S, S);
-  eCtx.fillStyle = '#000000'; eCtx.fillRect(0, 0, S, S);
+    const px = mkFace((cx) => {
+      if (isBright) { cx.fillStyle = '#dce6f0'; cx.fillRect(0,0,S,S); }
+      const g = cx.createLinearGradient(50, 0, 180, 0);
+      g.addColorStop(0, 'rgba(0,0,0,0)');
+      g.addColorStop(0.5, isCyber ? '#ff2e97' : isWarm ? '#ffc078' : '#e8f4ff');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      cx.fillStyle = g; cx.fillRect(40, 16, 150, S - 32);
+    });
+    const nx = mkFace((cx) => {
+      if (isBright) { cx.fillStyle = '#d4e2ee'; cx.fillRect(0,0,S,S); }
+      const g = cx.createLinearGradient(60, 0, 200, 0);
+      g.addColorStop(0, 'rgba(0,0,0,0)');
+      g.addColorStop(0.5, accent);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      cx.fillStyle = g; cx.fillRect(60, 10, 140, S - 20);
+    });
+    const py = mkFace((cx) => {
+      cx.fillStyle = isBright ? '#ffffff' : '#182436'; cx.fillRect(0, 0, S, S);
+      const rg = cx.createRadialGradient(S/2, S/2, 10, S/2, S/2, S * 0.45);
+      rg.addColorStop(0, '#ffffff'); rg.addColorStop(0.55, 'rgba(200,235,255,0.45)'); rg.addColorStop(1, 'rgba(0,0,0,0)');
+      cx.fillStyle = rg; cx.fillRect(0, 0, S, S);
+    });
+    const ny = mkFace((cx) => {
+      cx.fillStyle = isBright ? '#94a3b8' : '#05080f'; cx.fillRect(0, 0, S, S);
+    });
+    const pz = mkFace((cx) => {
+      if (isBright) { cx.fillStyle = '#e2ebf4'; cx.fillRect(0,0,S,S); }
+      cx.fillStyle = 'rgba(255,255,255,0.9)'; cx.fillRect(36, 20, 48, S - 40);
+      cx.fillStyle = isWarm ? 'rgba(255,180,100,0.5)' : 'rgba(0,229,255,0.38)'; cx.fillRect(178, 30, 30, S - 60);
+    });
+    const nz = mkFace((cx) => {
+      if (isBright) { cx.fillStyle = '#cbd5e1'; cx.fillRect(0,0,S,S); }
+      const g = cx.createLinearGradient(0, 20, S, 20);
+      g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(0.5, accent); g.addColorStop(1, 'rgba(0,0,0,0)');
+      cx.fillStyle = g; cx.fillRect(0, 14, S, S - 28);
+    });
+    const env = BABYLON.CubeTexture.CreateFromImages([px, py, pz, nx, ny, nz], scene, false);
+    scene.environmentTexture = env;
+    scene.environmentIntensity = isBright ? 1.0 : 1.35;
+  }
+  buildStudioEnvironment();
 
-  let hasEmissive = false;
-  const k = Math.max(0.15, Math.min(2.0, intensity ?? 1.0));
-  const rr = rng(7331);
+  // Camera
+  const camera = new BABYLON.ArcRotateCamera('cam', -Math.PI / 2, Math.PI / 2.15, CFG.cameraDistance || 6.2, BABYLON.Vector3.Zero(), scene);
+  camera.fov = ((CFG.fov || 36) * Math.PI) / 180;
+  camera.minZ = 0.05;
+  camera.maxZ = 100;
 
-  for (const fx of fxList) {
-    if (fx === 'brushed_linear') {
-      for (let i = 0; i < 650; i++) {
-        const y = rr() * S;
-        const lum = Math.floor(110 + (rr() - 0.5) * 90 * k);
-        bCtx.fillStyle = 'rgb(' + lum + ',' + lum + ',' + lum + ')';
-        bCtx.fillRect(0, y, S, 1 + rr() * 1.4);
-        cCtx.fillStyle = rr() > 0.5 ? 'rgba(255,255,255,' + (0.045 * k) + ')' : 'rgba(0,0,0,' + (0.055 * k) + ')';
-        cCtx.fillRect(0, y, S, 1);
-        const rLum = Math.floor(95 + rr() * 75);
-        rCtx.fillStyle = 'rgb(' + rLum + ',' + rLum + ',' + rLum + ')';
-        rCtx.fillRect(0, y, S, 1.5);
-      }
-    } else if (fx === 'carbon_weave') {
-      const cell = 32;
-      for (let y = 0; y < S; y += cell) {
-        for (let x = 0; x < S; x += cell) {
-          const alt = ((x / cell) + (y / cell)) % 2 === 0;
-          const g = alt ? cCtx.createLinearGradient(x, y, x + cell, y) : cCtx.createLinearGradient(x, y, x, y + cell);
-          g.addColorStop(0, '#0d1117');
-          g.addColorStop(0.5, secondaryHex || '#3a4250');
-          g.addColorStop(1, '#0d1117');
-          cCtx.fillStyle = g;
-          cCtx.fillRect(x, y, cell, cell);
-          bCtx.fillStyle = alt ? '#b8b8b8' : '#585858';
-          bCtx.fillRect(x + 2, y + 2, cell - 4, cell - 4);
-          rCtx.fillStyle = alt ? '#505050' : '#969696';
-          rCtx.fillRect(x, y, cell, cell);
+  // Lighting Rig (real photographic 3-point + grazing rim!)
+  const accentC3 = BABYLON.Color3.FromHexString(CFG.accentColor || '#00e5ff');
+  const hemi = new BABYLON.HemisphericLight('hemi', new BABYLON.Vector3(0, 1, 0), scene);
+  hemi.intensity = CFG.lighting === 'studio_bright' ? 0.95 : 0.35;
+  hemi.diffuse = new BABYLON.Color3(0.78, 0.90, 1.0);
+  hemi.groundColor = new BABYLON.Color3(0.06, 0.09, 0.15);
+
+  const key = new BABYLON.DirectionalLight('key', new BABYLON.Vector3(-0.7, -0.8, -0.65), scene);
+  key.position = new BABYLON.Vector3(4.5, 6.2, 4.8);
+  key.intensity = CFG.lighting === 'dramatic_rim' ? 1.5 : 2.9;
+  key.diffuse = CFG.lighting === 'golden_hour' ? new BABYLON.Color3(1, 0.8, 0.55) : new BABYLON.Color3(1, 0.99, 0.97);
+
+  const fill = new BABYLON.DirectionalLight('fill', new BABYLON.Vector3(0.85, -0.25, -0.5), scene);
+  fill.position = new BABYLON.Vector3(-5.0, 2.0, 3.0);
+  fill.intensity = CFG.lighting === 'cyber_neon' ? 2.2 : 1.05;
+  fill.diffuse = CFG.lighting === 'cyber_neon' ? new BABYLON.Color3(1, 0.2, 0.6) : new BABYLON.Color3(0.45, 0.78, 1.0);
+
+  const rim = new BABYLON.DirectionalLight('rim', new BABYLON.Vector3(0.35, -0.35, 0.88), scene);
+  rim.position = new BABYLON.Vector3(-2.5, 3.2, -5.5);
+  rim.intensity = CFG.lighting === 'dramatic_rim' ? 4.4 : 3.2;
+  rim.diffuse = accentC3;
+
+  // Post-processing pipeline (subtle cinematic bloom + FXAA!)
+  try {
+    const pipe = new BABYLON.DefaultRenderingPipeline('studioPipe', true, scene, [camera]);
+    pipe.samples = 4;
+    pipe.fxaaEnabled = true;
+    pipe.bloomEnabled = true;
+    pipe.bloomThreshold = 0.72;
+    pipe.bloomWeight = 0.32;
+    pipe.bloomKernel = 48;
+    pipe.bloomScale = 0.5;
+  } catch (e) {
+    // Graceful fallback on minimal WebGL drivers
+  }
+
+  // Seamless high-res procedural PBR texture generator (albedo + bump + optional emissive)
+  function makeMaps(baseHex, secHex, accHex, fxList, scaleX, scaleY, intensity) {
+    const list = (fxList || []).filter(f => f && f !== 'none');
+    if (list.length === 0) return null;
+    const S = 1024;
+    const needsEmi = list.some(f => f === 'grid_cyber' || f === 'glowing_circuits');
+    const colTex = new BABYLON.DynamicTexture('albedo_' + Math.random(), S, scene, true);
+    const bmpTex = new BABYLON.DynamicTexture('bump_' + Math.random(), S, scene, true);
+    const emiTex = needsEmi ? new BABYLON.DynamicTexture('emi_' + Math.random(), S, scene, true) : null;
+
+    const cCtx = colTex.getContext();
+    const bCtx = bmpTex.getContext();
+    const eCtx = emiTex ? emiTex.getContext() : null;
+    cCtx.fillStyle = baseHex || '#888888'; cCtx.fillRect(0, 0, S, S);
+    bCtx.fillStyle = '#808080'; bCtx.fillRect(0, 0, S, S);
+    if (eCtx) { eCtx.fillStyle = '#000000'; eCtx.fillRect(0, 0, S, S); }
+
+    let hasEmissive = false;
+    const k = Math.max(0.15, Math.min(2.0, intensity ?? 1.0));
+    const rr = rng(9001);
+
+    for (const fx of list) {
+      if (fx === 'brushed_linear') {
+        for (let i = 0; i < 1400; i++) {
+          const y = rr() * S;
+          const lum = Math.floor(110 + (rr() - 0.5) * 90 * k);
+          bCtx.fillStyle = 'rgb(' + lum + ',' + lum + ',' + lum + ')';
+          bCtx.fillRect(0, y, S, 1 + rr() * 1.4);
+          cCtx.fillStyle = rr() > 0.5 ? 'rgba(255,255,255,' + (0.045 * k) + ')' : 'rgba(0,0,0,' + (0.055 * k) + ')';
+          cCtx.fillRect(0, y, S, 1.2);
         }
-      }
-    } else if (fx === 'hex_grid') {
-      const rad = 24;
-      const dx = rad * 1.5, dy = rad * Math.sqrt(3);
-      cCtx.strokeStyle = accentHex || '#00e5ff'; cCtx.lineWidth = 2.4;
-      bCtx.strokeStyle = '#d8d8d8'; bCtx.lineWidth = 3;
-      rCtx.strokeStyle = '#383838'; rCtx.lineWidth = 3;
-      for (let row = -1; row < S / dy + 2; row++) {
-        for (let col = -1; col < S / dx + 2; col++) {
-          const cx = col * dx;
-          const cy = row * dy + (col % 2 ? dy / 2 : 0);
-          for (const ctx of [cCtx, bCtx, rCtx]) {
-            ctx.beginPath();
-            for (let i = 0; i < 6; i++) {
-              const a = (Math.PI / 3) * i;
-              const px = cx + Math.cos(a) * rad * 0.92;
-              const py = cy + Math.sin(a) * rad * 0.92;
-              if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      } else if (fx === 'carbon_weave') {
+        const cell = 32;
+        for (let y = 0; y < S; y += cell) {
+          for (let x = 0; x < S; x += cell) {
+            const alt = ((x / cell) + (y / cell)) % 2 === 0;
+            const g = alt ? cCtx.createLinearGradient(x, y, x + cell, y) : cCtx.createLinearGradient(x, y, x, y + cell);
+            g.addColorStop(0, '#090d14'); g.addColorStop(0.5, secHex || '#424d5e'); g.addColorStop(1, '#090d14');
+            cCtx.fillStyle = g; cCtx.fillRect(x, y, cell, cell);
+            bCtx.fillStyle = alt ? '#c4c4c4' : '#505050'; bCtx.fillRect(x + 2, y + 2, cell - 4, cell - 4);
+          }
+        }
+      } else if (fx === 'knurled_metal') {
+        bCtx.fillStyle = '#303030'; bCtx.fillRect(0, 0, S, S);
+        for (let y = -S; y < S * 2; y += 22) {
+          bCtx.strokeStyle = '#ececec'; bCtx.lineWidth = 5;
+          bCtx.beginPath(); bCtx.moveTo(0, y); bCtx.lineTo(S, y + S); bCtx.stroke();
+          bCtx.beginPath(); bCtx.moveTo(0, y + S); bCtx.lineTo(S, y); bCtx.stroke();
+          cCtx.strokeStyle = 'rgba(0,0,0,' + (0.3 * k) + ')'; cCtx.lineWidth = 3;
+          cCtx.beginPath(); cCtx.moveTo(0, y); cCtx.lineTo(S, y + S); cCtx.stroke();
+          cCtx.beginPath(); cCtx.moveTo(0, y + S); cCtx.lineTo(S, y); cCtx.stroke();
+        }
+      } else if (fx === 'condensation_droplets') {
+        // Real glossy round water beads with rim shadow & highlight!
+        for (let i = 0; i < 360; i++) {
+          const x = rr() * S, y = rr() * S;
+          const rad = 3.5 + Math.pow(rr(), 2.1) * 16 * Math.min(1.3, k);
+          const bg = bCtx.createRadialGradient(x, y, rad * 0.1, x, y, rad);
+          bg.addColorStop(0, '#ffffff'); bg.addColorStop(0.7, '#d0d0d0'); bg.addColorStop(1, '#808080');
+          bCtx.fillStyle = bg; bCtx.beginPath(); bCtx.arc(x, y, rad, 0, Math.PI * 2); bCtx.fill();
+          const cg = cCtx.createRadialGradient(x - rad * 0.28, y - rad * 0.28, 0.5, x, y, rad);
+          cg.addColorStop(0, 'rgba(255,255,255,0.62)');
+          cg.addColorStop(0.5, 'rgba(180,235,255,0.16)');
+          cg.addColorStop(1, 'rgba(0,0,0,0.28)');
+          cCtx.fillStyle = cg; cCtx.beginPath(); cCtx.arc(x, y, rad, 0, Math.PI * 2); cCtx.fill();
+        }
+      } else if (fx === 'hex_grid') {
+        const rad = 36, dx = rad * 1.5, dy = rad * Math.sqrt(3);
+        cCtx.strokeStyle = accHex || '#00e5ff'; cCtx.lineWidth = 3; bCtx.strokeStyle = '#e0e0e0'; bCtx.lineWidth = 4;
+        for (let row = -1; row < S / dy + 2; row++) {
+          for (let col = -1; col < S / dx + 2; col++) {
+            const cx = col * dx, cy = row * dy + (col % 2 ? dy / 2 : 0);
+            for (const ctx of [cCtx, bCtx]) {
+              ctx.beginPath();
+              for (let i = 0; i < 6; i++) {
+                const a = (Math.PI / 3) * i;
+                const px = cx + Math.cos(a) * rad * 0.92, py = cy + Math.sin(a) * rad * 0.92;
+                if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+              }
+              ctx.closePath(); ctx.globalAlpha = ctx === cCtx ? 0.4 * k : 0.9; ctx.stroke(); ctx.globalAlpha = 1;
             }
-            ctx.closePath();
-            ctx.globalAlpha = ctx === cCtx ? 0.35 * k : 0.9;
-            ctx.stroke();
-            ctx.globalAlpha = 1;
           }
         }
-      }
-    } else if (fx === 'knurled_metal') {
-      const step = 16;
-      bCtx.fillStyle = '#353535'; bCtx.fillRect(0, 0, S, S);
-      for (let y = -S; y < S * 2; y += step) {
-        bCtx.strokeStyle = '#e5e5e5'; bCtx.lineWidth = 3;
-        bCtx.beginPath(); bCtx.moveTo(0, y); bCtx.lineTo(S, y + S); bCtx.stroke();
-        bCtx.beginPath(); bCtx.moveTo(0, y + S); bCtx.lineTo(S, y); bCtx.stroke();
-        cCtx.strokeStyle = 'rgba(0,0,0,' + (0.28 * k) + ')'; cCtx.lineWidth = 2;
-        cCtx.beginPath(); cCtx.moveTo(0, y); cCtx.lineTo(S, y + S); cCtx.stroke();
-        cCtx.beginPath(); cCtx.moveTo(0, y + S); cCtx.lineTo(S, y); cCtx.stroke();
-      }
-    } else if (fx === 'scratched_wear') {
-      for (let i = 0; i < 160; i++) {
-        const x = rr() * S, y = rr() * S, len = 18 + rr() * 90, ang = rr() * Math.PI * 2;
-        cCtx.strokeStyle = 'rgba(255,255,255,' + (0.14 * k * rr()) + ')';
-        cCtx.lineWidth = 0.8 + rr() * 1.4;
-        cCtx.beginPath(); cCtx.moveTo(x, y); cCtx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len); cCtx.stroke();
-        bCtx.strokeStyle = '#404040'; bCtx.lineWidth = 1.6;
-        bCtx.beginPath(); bCtx.moveTo(x, y); bCtx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len); bCtx.stroke();
-        rCtx.strokeStyle = '#e0e0e0'; rCtx.lineWidth = 2;
-        rCtx.beginPath(); rCtx.moveTo(x, y); rCtx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len); rCtx.stroke();
-      }
-    } else if (fx === 'condensation_droplets') {
-      // Crisp realistic water droplets + subtle cold mist film!
-      rCtx.fillStyle = '#929292'; rCtx.fillRect(0, 0, S, S);
-      for (let i = 0; i < 240; i++) {
-        const x = rr() * S, y = rr() * S;
-        const rad = 2.5 + Math.pow(rr(), 2.2) * 14 * Math.min(1.4, k);
-        // Bump dome
-        const bg = bCtx.createRadialGradient(x, y, rad * 0.1, x, y, rad);
-        bg.addColorStop(0, '#ffffff');
-        bg.addColorStop(0.75, '#c8c8c8');
-        bg.addColorStop(1, '#808080');
-        bCtx.fillStyle = bg; bCtx.beginPath(); bCtx.arc(x, y, rad, 0, Math.PI * 2); bCtx.fill();
-        // Glossy smooth droplet in roughness map
-        rCtx.fillStyle = '#080808'; rCtx.beginPath(); rCtx.arc(x, y, rad * 0.92, 0, Math.PI * 2); rCtx.fill();
-        // Subtle bright specular rim on albedo
-        const cg = cCtx.createRadialGradient(x - rad * 0.25, y - rad * 0.25, 0.5, x, y, rad);
-        cg.addColorStop(0, 'rgba(255,255,255,0.48)');
-        cg.addColorStop(0.6, 'rgba(200,240,255,0.14)');
-        cg.addColorStop(1, 'rgba(0,0,0,0.22)');
-        cCtx.fillStyle = cg; cCtx.beginPath(); cCtx.arc(x, y, rad, 0, Math.PI * 2); cCtx.fill();
-      }
-    } else if (fx === 'frost_ice') {
-      for (let i = 0; i < 900; i++) {
-        const x = rr() * S, y = rr() * S, sz = 3 + rr() * 22;
-        cCtx.fillStyle = 'rgba(220,248,255,' + (0.08 * k) + ')';
-        cCtx.fillRect(x, y, sz, sz * 0.4);
-        const lum = Math.floor(110 + rr() * 140);
-        bCtx.fillStyle = 'rgba(' + lum + ',' + lum + ',' + lum + ',0.35)';
-        bCtx.beginPath(); bCtx.arc(x, y, sz * 0.5, 0, Math.PI * 2); bCtx.fill();
-      }
-    } else if (fx === 'rust_patina') {
-      for (let i = 0; i < 420; i++) {
-        const x = rr() * S, y = rr() * S, rad = 4 + rr() * 34;
-        const g = cCtx.createRadialGradient(x, y, 0, x, y, rad);
-        g.addColorStop(0, i % 4 === 0 ? 'rgba(146,64,14,' + (0.45 * k) + ')' : 'rgba(67,130,115,' + (0.28 * k) + ')');
-        g.addColorStop(1, 'rgba(0,0,0,0)');
-        cCtx.fillStyle = g; cCtx.beginPath(); cCtx.arc(x, y, rad, 0, Math.PI * 2); cCtx.fill();
-        rCtx.fillStyle = 'rgba(235,235,235,0.25)'; rCtx.beginPath(); rCtx.arc(x, y, rad * 0.7, 0, Math.PI * 2); rCtx.fill();
-        bCtx.fillStyle = 'rgba(60,60,60,0.3)'; bCtx.beginPath(); bCtx.arc(x, y, rad * 0.6, 0, Math.PI * 2); bCtx.fill();
-      }
-    } else if (fx === 'marble_veins') {
-      for (let v = 0; v < 18; v++) {
-        let px = rr() * S, py = rr() * S;
-        cCtx.strokeStyle = secondaryHex || 'rgba(71,85,105,0.45)';
-        cCtx.lineWidth = 1 + rr() * 5;
-        cCtx.globalAlpha = 0.25 + rr() * 0.4;
-        cCtx.beginPath(); cCtx.moveTo(px, py);
-        for (let s = 0; s < 16; s++) {
-          px += 30 + (rr() - 0.35) * 40;
-          py += (rr() - 0.5) * 65;
-          cCtx.lineTo(px, py);
+      } else if (fx === 'scratched_wear') {
+        for (let i = 0; i < 240; i++) {
+          const x = rr() * S, y = rr() * S, len = 24 + rr() * 140, ang = rr() * Math.PI * 2;
+          cCtx.strokeStyle = 'rgba(255,255,255,' + (0.14 * k * rr()) + ')'; cCtx.lineWidth = 1 + rr() * 1.8;
+          cCtx.beginPath(); cCtx.moveTo(x, y); cCtx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len); cCtx.stroke();
+          bCtx.strokeStyle = '#383838'; bCtx.lineWidth = 2;
+          bCtx.beginPath(); bCtx.moveTo(x, y); bCtx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len); bCtx.stroke();
         }
-        cCtx.stroke();
+      } else if (fx === 'frost_ice') {
+        for (let i = 0; i < 1200; i++) {
+          const x = rr() * S, y = rr() * S, sz = 4 + rr() * 28;
+          cCtx.fillStyle = 'rgba(220,248,255,' + (0.09 * k) + ')'; cCtx.fillRect(x, y, sz, sz * 0.45);
+          const lum = Math.floor(110 + rr() * 145);
+          bCtx.fillStyle = 'rgba(' + lum + ',' + lum + ',' + lum + ',0.35)'; bCtx.beginPath(); bCtx.arc(x, y, sz * 0.45, 0, Math.PI * 2); bCtx.fill();
+        }
+      } else if (fx === 'rust_patina') {
+        for (let i = 0; i < 500; i++) {
+          const x = rr() * S, y = rr() * S, rad = 8 + rr() * 48;
+          const g = cCtx.createRadialGradient(x, y, 0, x, y, rad);
+          g.addColorStop(0, i % 4 === 0 ? 'rgba(146,64,14,' + (0.45 * k) + ')' : 'rgba(67,130,115,' + (0.3 * k) + ')');
+          g.addColorStop(1, 'rgba(0,0,0,0)');
+          cCtx.fillStyle = g; cCtx.beginPath(); cCtx.arc(x, y, rad, 0, Math.PI * 2); cCtx.fill();
+        }
+      } else if (fx === 'marble_veins') {
+        for (let v = 0; v < 24; v++) {
+          let px = rr() * S, py = rr() * S;
+          cCtx.strokeStyle = secHex || 'rgba(71,85,105,0.45)'; cCtx.lineWidth = 1.5 + rr() * 6; cCtx.globalAlpha = 0.25 + rr() * 0.4;
+          cCtx.beginPath(); cCtx.moveTo(px, py);
+          for (let s = 0; s < 18; s++) { px += 40 + (rr() - 0.35) * 55; py += (rr() - 0.5) * 90; cCtx.lineTo(px, py); }
+          cCtx.stroke(); cCtx.globalAlpha = 1;
+        }
+      } else if (fx === 'wood_grain') {
+        for (let y = 0; y < S; y += 4) {
+          const w = Math.sin(y * 0.025) * 24 + Math.sin(y * 0.11) * 8;
+          cCtx.fillStyle = Math.floor((y + w) / 22) % 2 === 0 ? (secHex || '#6b4226') : (baseHex || '#9c6b3f');
+          cCtx.globalAlpha = 0.4; cCtx.fillRect(0, y, S, 5);
+          bCtx.fillStyle = Math.floor((y + w) / 22) % 2 === 0 ? '#686868' : '#969696'; bCtx.fillRect(0, y, S, 5);
+        }
         cCtx.globalAlpha = 1;
-      }
-    } else if (fx === 'wood_grain') {
-      for (let y = 0; y < S; y += 3) {
-        const w = Math.sin(y * 0.04) * 18 + Math.sin(y * 0.17) * 6;
-        cCtx.fillStyle = (Math.floor((y + w) / 14) % 2 === 0) ? (secondaryHex || '#6b4226') : (baseColorHex || '#9c6b3f');
-        cCtx.globalAlpha = 0.38;
-        cCtx.fillRect(0, y, S, 4);
-        bCtx.fillStyle = Math.floor((y + w) / 14) % 2 === 0 ? '#686868' : '#969696';
-        bCtx.fillRect(0, y, S, 4);
-      }
-      cCtx.globalAlpha = 1;
-    } else if (fx === 'noise_grain') {
-      const imgB = bCtx.getImageData(0, 0, S, S);
-      const imgC = cCtx.getImageData(0, 0, S, S);
-      for (let i = 0; i < imgB.data.length; i += 4) {
-        const n = (rr() - 0.5) * 58 * k;
-        imgB.data[i] = imgB.data[i + 1] = imgB.data[i + 2] = Math.max(0, Math.min(255, 128 + n));
-        imgC.data[i] = Math.max(0, Math.min(255, imgC.data[i] + n * 0.22));
-        imgC.data[i + 1] = Math.max(0, Math.min(255, imgC.data[i + 1] + n * 0.22));
-        imgC.data[i + 2] = Math.max(0, Math.min(255, imgC.data[i + 2] + n * 0.22));
-      }
-      bCtx.putImageData(imgB, 0, 0);
-      cCtx.putImageData(imgC, 0, 0);
-    } else if (fx === 'striped_bands') {
-      for (let y = 0; y < S; y += 64) {
-        cCtx.fillStyle = secondaryHex || '#1e293b';
-        cCtx.fillRect(0, y, S, 24);
-      }
-    } else if (fx === 'gradient_fade') {
-      const g = cCtx.createLinearGradient(0, 0, 0, S);
-      g.addColorStop(0, baseColorHex || '#00e5ff');
-      g.addColorStop(1, secondaryHex || '#09090b');
-      cCtx.fillStyle = g; cCtx.fillRect(0, 0, S, S);
-    } else if (fx === 'grid_cyber' || fx === 'glowing_circuits') {
-      hasEmissive = true;
-      const neon = accentHex || '#00e5ff';
-      const step = fx === 'grid_cyber' ? 32 : 48;
-      eCtx.strokeStyle = neon; eCtx.lineWidth = fx === 'grid_cyber' ? 2 : 3;
-      cCtx.strokeStyle = neon; cCtx.lineWidth = 2;
-      if (fx === 'grid_cyber') {
-        for (let i = 0; i <= S; i += step) {
-          eCtx.beginPath(); eCtx.moveTo(i, 0); eCtx.lineTo(i, S); eCtx.stroke();
-          eCtx.beginPath(); eCtx.moveTo(0, i); eCtx.lineTo(S, i); eCtx.stroke();
-          cCtx.beginPath(); cCtx.moveTo(i, 0); cCtx.lineTo(i, S); cCtx.stroke();
-          cCtx.beginPath(); cCtx.moveTo(0, i); cCtx.lineTo(S, i); cCtx.stroke();
+      } else if (fx === 'noise_grain') {
+        const ib = bCtx.getImageData(0, 0, S, S);
+        for (let i = 0; i < ib.data.length; i += 4) {
+          const n = (rr() - 0.5) * 44 * k;
+          ib.data[i] = ib.data[i + 1] = ib.data[i + 2] = Math.max(0, Math.min(255, 128 + n));
         }
-      } else {
-        for (let i = 0; i < 42; i++) {
-          let x = Math.floor(rr() * 10) * step, y = Math.floor(rr() * 10) * step;
-          eCtx.beginPath(); eCtx.moveTo(x, y);
-          for (let j = 0; j < 4; j++) {
-            if (rr() > 0.5) x += (rr() > 0.5 ? 1 : -1) * step;
-            else y += (rr() > 0.5 ? 1 : -1) * step;
-            eCtx.lineTo(x, y);
+        bCtx.putImageData(ib, 0, 0);
+      } else if (fx === 'striped_bands') {
+        for (let y = 0; y < S; y += 128) { cCtx.fillStyle = secHex || '#1e293b'; cCtx.fillRect(0, y, S, 42); }
+      } else if (fx === 'gradient_fade') {
+        const g = cCtx.createLinearGradient(0, 0, 0, S);
+        g.addColorStop(0, baseHex || '#00e5ff'); g.addColorStop(1, secHex || '#09090b');
+        cCtx.fillStyle = g; cCtx.fillRect(0, 0, S, S);
+      } else if (fx === 'grid_cyber' || fx === 'glowing_circuits') {
+        hasEmissive = true;
+        const neon = accHex || '#00e5ff';
+        const step = fx === 'grid_cyber' ? 64 : 80;
+        eCtx.strokeStyle = neon; eCtx.lineWidth = fx === 'grid_cyber' ? 4 : 6;
+        cCtx.strokeStyle = neon; cCtx.lineWidth = 3;
+        if (fx === 'grid_cyber') {
+          for (let i = 0; i <= S; i += step) {
+            eCtx.beginPath(); eCtx.moveTo(i, 0); eCtx.lineTo(i, S); eCtx.stroke();
+            eCtx.beginPath(); eCtx.moveTo(0, i); eCtx.lineTo(S, i); eCtx.stroke();
           }
-          eCtx.stroke();
-          eCtx.fillStyle = neon; eCtx.beginPath(); eCtx.arc(x, y, 5, 0, Math.PI * 2); eCtx.fill();
+        } else {
+          for (let i = 0; i < 48; i++) {
+            let x = Math.floor(rr() * 12) * step, y = Math.floor(rr() * 12) * step;
+            eCtx.beginPath(); eCtx.moveTo(x, y);
+            for (let j = 0; j < 4; j++) { if (rr() > 0.5) x += (rr() > 0.5 ? 1 : -1) * step; else y += (rr() > 0.5 ? 1 : -1) * step; eCtx.lineTo(x, y); }
+            eCtx.stroke(); eCtx.fillStyle = neon; eCtx.beginPath(); eCtx.arc(x, y, 8, 0, Math.PI * 2); eCtx.fill();
+          }
+        }
+      } else if (fx === 'hammered_metal') {
+        for (let i = 0; i < 320; i++) {
+          const x = rr() * S, y = rr() * S, rad = 16 + rr() * 34;
+          const g = bCtx.createRadialGradient(x, y, 0, x, y, rad);
+          g.addColorStop(0, '#3e3e3e'); g.addColorStop(0.8, '#bdbdbd'); g.addColorStop(1, '#808080');
+          bCtx.fillStyle = g; bCtx.beginPath(); bCtx.arc(x, y, rad, 0, Math.PI * 2); bCtx.fill();
+        }
+      } else if (fx === 'dot_matrix') {
+        for (let y = 16; y < S; y += 32) {
+          for (let x = 16; x < S; x += 32) {
+            cCtx.fillStyle = secHex || 'rgba(255,255,255,0.28)'; cCtx.beginPath(); cCtx.arc(x, y, 7, 0, Math.PI * 2); cCtx.fill();
+            bCtx.fillStyle = '#c8c8c8'; bCtx.beginPath(); bCtx.arc(x, y, 7, 0, Math.PI * 2); bCtx.fill();
+          }
         }
       }
-    } else if (fx === 'hammered_metal') {
-      for (let i = 0; i < 220; i++) {
-        const x = rr() * S, y = rr() * S, rad = 10 + rr() * 24;
-        const g = bCtx.createRadialGradient(x, y, 0, x, y, rad);
-        g.addColorStop(0, '#3e3e3e'); g.addColorStop(0.8, '#b8b8b8'); g.addColorStop(1, '#808080');
-        bCtx.fillStyle = g; bCtx.beginPath(); bCtx.arc(x, y, rad, 0, Math.PI * 2); bCtx.fill();
+    }
+
+    for (const tex of [colTex, bmpTex, emiTex].filter(Boolean)) {
+      tex.wrapU = BABYLON.Texture.WRAP_ADDRESSMODE;
+      tex.wrapV = BABYLON.Texture.WRAP_ADDRESSMODE;
+      tex.uScale = Math.max(0.25, scaleX || 1);
+      tex.vScale = Math.max(0.25, scaleY || 1);
+      tex.update(false);
+    }
+    return { albedo: colTex, bump: bmpTex, emissive: hasEmissive && emiTex ? emiTex : null };
+  }
+
+  function makeMaterial(cfg = {}, uvScaleX = 1, uvScaleY = 1) {
+    const preset = MAT_PRESETS[cfg.preset || 'matte_obsidian'] || MAT_PRESETS.matte_obsidian;
+    const baseHex = cfg.color || preset.color || '#9aa7b4';
+    const secHex = cfg.secondaryColor || preset.secondaryColor || '#334155';
+    const accHex = cfg.accentColor || CFG.accentColor || '#00e5ff';
+
+    const fxList = [];
+    if (Array.isArray(cfg.textureEffects)) fxList.push(...cfg.textureEffects);
+    else if (cfg.textureEffect) fxList.push(cfg.textureEffect);
+    else if (Array.isArray(preset.defaultFx)) fxList.push(...preset.defaultFx);
+
+    const sc = cfg.textureScale ?? 1;
+    const maps = makeMaps(baseHex, secHex, accHex, fxList, sc * uvScaleX, sc * uvScaleY, cfg.textureIntensity);
+
+    const mat = new BABYLON.PBRMaterial('mat_' + Math.random(), scene);
+    mat.albedoColor = maps ? BABYLON.Color3.White() : BABYLON.Color3.FromHexString(baseHex);
+    mat.metallic = cfg.metalness ?? preset.metalness ?? 0.2;
+    mat.roughness = cfg.roughness ?? preset.roughness ?? 0.35;
+    mat.environmentIntensity = cfg.envMapIntensity ?? preset.envMapIntensity ?? 1.3;
+    mat.wireframe = Boolean(cfg.wireframe);
+    mat.backFaceCulling = true;
+
+    if (maps) {
+      mat.albedoTexture = maps.albedo;
+      mat.bumpTexture = maps.bump;
+      mat.bumpTexture.level = cfg.bumpScale ?? preset.bumpScale ?? 0.16;
+      if (maps.emissive) {
+        mat.emissiveTexture = maps.emissive;
+        mat.emissiveColor = BABYLON.Color3.FromHexString(cfg.emissive || accHex);
+        mat.emissiveIntensity = cfg.emissiveIntensity ?? 1.6;
       }
-    } else if (fx === 'dot_matrix') {
-      const step = 20;
-      for (let y = step / 2; y < S; y += step) {
-        for (let x = step / 2; x < S; x += step) {
-          cCtx.fillStyle = secondaryHex || 'rgba(255,255,255,0.28)';
-          cCtx.beginPath(); cCtx.arc(x, y, 4.2, 0, Math.PI * 2); cCtx.fill();
-          bCtx.fillStyle = '#c8c8c8'; bCtx.beginPath(); bCtx.arc(x, y, 4.2, 0, Math.PI * 2); bCtx.fill();
+    }
+
+    if (cfg.emissive || preset.emissive) {
+      mat.emissiveColor = BABYLON.Color3.FromHexString(cfg.emissive || preset.emissive);
+      mat.emissiveIntensity = cfg.emissiveIntensity ?? preset.emissiveIntensity ?? 1.8;
+    }
+
+    const cc = cfg.clearcoat ?? preset.clearcoat ?? 0;
+    if (cc > 0) {
+      mat.clearCoat.isEnabled = true;
+      mat.clearCoat.intensity = cc;
+      mat.clearCoat.roughness = cfg.clearcoatRoughness ?? preset.clearcoatRoughness ?? 0.08;
+    }
+
+    const irid = cfg.iridescence ?? preset.iridescence ?? 0;
+    if (irid > 0) {
+      mat.iridescence.isEnabled = true;
+      mat.iridescence.intensity = irid;
+      mat.iridescence.indexOfRefraction = 1.6;
+    }
+
+    const trans = cfg.transmission ?? preset.transmission ?? 0;
+    if (trans > 0) {
+      mat.alpha = cfg.opacity ?? preset.opacity ?? 0.48;
+      mat.transparencyMode = BABYLON.PBRMaterial.PBRMATERIAL_ALPHABLEND;
+      mat.subSurface.isTranslucencyEnabled = true;
+      mat.subSurface.translucencyIntensity = 0.65;
+      mat.subSurface.indexOfRefraction = cfg.ior ?? preset.ior ?? 1.5;
+    } else if ((cfg.opacity ?? preset.opacity ?? 1) < 1) {
+      mat.alpha = cfg.opacity ?? preset.opacity;
+      mat.transparencyMode = BABYLON.PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    }
+    return mat;
+  }
+
+  function makeLabelTexture(lbl = {}) {
+    const dt = new BABYLON.DynamicTexture('lbl_' + Math.random(), { width: 1024, height: 512 }, scene, true);
+    const ctx = dt.getContext();
+    dt.hasAlpha = !lbl.bgColor || lbl.bgColor === 'transparent';
+    ctx.clearRect(0, 0, 1024, 512);
+    if (lbl.bgColor && lbl.bgColor !== 'transparent') { ctx.fillStyle = lbl.bgColor; ctx.fillRect(0, 0, 1024, 512); }
+    const text = lbl.text || 'HYPOBHO';
+    const acc = lbl.accentColor || CFG.accentColor || '#00e5ff';
+    ctx.save(); ctx.translate(512, 256); if (lbl.vertical) ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = lbl.color || '#FFFFFF';
+    ctx.shadowColor = acc; ctx.shadowBlur = 22;
+    ctx.font = '800 ' + (lbl.fontSize || (lbl.vertical ? 58 : 96)) + 'px "Segoe UI", sans-serif';
+    ctx.fillText(lbl.vertical ? text.split('').join(' ') : text, 0, lbl.subtext ? -26 : 0);
+    if (lbl.subtext) { ctx.shadowBlur = 0; ctx.font = '600 32px "Segoe UI", sans-serif'; ctx.fillStyle = acc; ctx.fillText(lbl.subtext, 0, 44); }
+    ctx.restore();
+    dt.update();
+    return dt;
+  }
+
+  const root = new BABYLON.TransformNode('root', scene);
+  const explodeItems = [];
+  function regExp(mesh, off) {
+    if (off && (off[0] || off[1] || off[2])) explodeItems.push({ mesh, base: mesh.position.clone(), off: new BABYLON.Vector3(...off) });
+  }
+
+  function buildPreset(name) {
+    const acc = CFG.accentColor || '#00e5ff';
+    const mainCfg = { ...(CFG.material || {}) };
+    const mk = (mesh, mat, pos = [0, 0, 0], rot = [0, 0, 0], exp = null) => {
+      mesh.material = mat;
+      mesh.position.set(...pos);
+      mesh.rotation.set(rot[0] * Math.PI / 180, rot[1] * Math.PI / 180, rot[2] * Math.PI / 180);
+      mesh.parent = root;
+      if (exp) regExp(mesh, exp);
+      return mesh;
+    };
+
+    if (name === 'water_bottle') {
+      // Sculpted high-segment double-wall flagship bottle (real rounded base, shoulder curve, ergonomic bevels!)
+      const prof = [
+        [0.01, -1.52], [0.42, -1.52], [0.54, -1.44], [0.59, -1.26],
+        [0.59, 0.48], [0.57, 0.66], [0.50, 0.84], [0.42, 0.99], [0.42, 1.12]
+      ].map(p => new BABYLON.Vector3(p[0], p[1], 0));
+      const bodyMat = CFG.showInternalCore
+        ? makeMaterial({ preset: 'tinted_glass', color: mainCfg.color || '#0675ad', opacity: 0.40, transmission: 0.72, roughness: 0.06, textureEffects: mainCfg.textureEffects }, 2.0, 1.4)
+        : makeMaterial({ preset: 'brushed_steel', ...mainCfg }, 2.0, 1.4);
+      const body = mk(BABYLON.MeshBuilder.CreateLathe('body', { shape: prof, tessellation: 96, sideOrientation: BABYLON.Mesh.DOUBLESIDE }, scene), bodyMat, [0,0,0], [0,0,0], [0,-0.32,0]);
+
+      // Protective matte-rubber base bumper boot
+      const bootProf = [[0.44,-1.54],[0.57,-1.47],[0.605,-1.28],[0.605,-1.18],[0.59,-1.18]].map(p => new BABYLON.Vector3(p[0],p[1],0));
+      mk(BABYLON.MeshBuilder.CreateLathe('boot', { shape: bootProf, tessellation: 96 }, scene), makeMaterial({ preset: 'matte_rubber', color: '#0d121a' }), [0,0,0], [0,0,0], [0,-0.78,0]);
+
+      // Brushed stainless neck collar + glowing cyan LED filter-status ring
+      const steel = makeMaterial({ preset: 'brushed_steel', color: '#aeb9c4' }, 2.5, 0.5);
+      const obs = makeMaterial({ preset: 'matte_obsidian', color: '#11161f' }, 2, 1);
+      const neon = makeMaterial({ preset: 'emissive_neon', color: acc, emissive: acc, emissiveIntensity: 2.2 });
+      mk(BABYLON.MeshBuilder.CreateCylinder('collar', { diameter: 0.89, height: 0.14, tessellation: 96 }, scene), steel, [0,1.15,0], [0,0,0], [0,0.55,0]);
+      mk(BABYLON.MeshBuilder.CreateTorus('led', { diameter: 0.90, thickness: 0.036, tessellation: 96 }, scene), neon, [0,1.24,0], [0,0,0], [0,0.82,0]);
+
+      // Precision chamfered twist cap with knurled grip!
+      const capProf = [[0.01,1.23],[0.425,1.23],[0.45,1.27],[0.45,1.60],[0.41,1.67],[0.01,1.67]].map(p => new BABYLON.Vector3(p[0],p[1],0));
+      mk(BABYLON.MeshBuilder.CreateLathe('cap', { shape: capProf, tessellation: 96 }, scene), makeMaterial({ preset: 'matte_obsidian', color: '#151b26', textureEffects: ['knurled_metal'], textureScale: 2.2 }), [0,0,0], [0,0,0], [0,1.28,0]);
+      // Sculpted steel carry loop arch
+      const loopPts = [];
+      for (let i = 0; i <= 24; i++) { const a = (i / 24) * Math.PI; loopPts.push(new BABYLON.Vector3(Math.cos(a) * 0.30, 1.66 + Math.sin(a) * 0.28, 0)); }
+      mk(BABYLON.MeshBuilder.CreateTube('loop', { path: loopPts, radius: 0.042, tessellation: 24, cap: BABYLON.Mesh.CAP_ALL }, scene), steel, [0,0,0], [0,0,0], [0,1.72,0]);
+
+      // Internal multi-stage carbon filter core!
+      if (CFG.showInternalCore || CFG.animation === 'explode_parts') {
+        mk(BABYLON.MeshBuilder.CreateCylinder('filterCore', { diameter: 0.48, height: 1.08, tessellation: 64 }, scene), obs, [0,0.34,0], [0,0,0], [0,0.40,0]);
+        for (const yy of [0.02, 0.34, 0.66]) {
+          mk(BABYLON.MeshBuilder.CreateTorus('stageRing', { diameter: 0.505, thickness: 0.042, tessellation: 64 }, scene), neon, [0,yy,0], [0,0,0], [0,0.40,0]);
         }
+        mk(BABYLON.MeshBuilder.CreateCylinder('dipTube', { diameter: 0.09, height: 1.25, tessellation: 24 }, scene), makeMaterial({ preset: 'frosted_glass', color: '#7ceeff', opacity: 0.65 }), [0,-0.45,0], [0,0,0], [0,0.05,0]);
       }
-    }
-  }
 
-  const wrap = (canvas, isColor) => {
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    const rep = Math.max(0.25, scale || 1);
-    tex.repeat.set(rep, rep);
-    if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
-    tex.needsUpdate = true;
-    return tex;
-  };
-  return {
-    map: wrap(colC, true),
-    bumpMap: wrap(bmpC, false),
-    roughnessMap: wrap(rghC, false),
-    emissiveMap: hasEmissive ? wrap(emiC, true) : null,
-  };
-}
-
-function makeMaterial(cfg = {}) {
-  const preset = MAT_PRESETS[cfg.preset || 'matte_obsidian'] || MAT_PRESETS.matte_obsidian;
-  const colorHex = cfg.color || preset.color || '#9aa7b4';
-  const secondaryHex = cfg.secondaryColor || preset.secondaryColor || '#334155';
-  const accentHex = cfg.accentColor || CFG.accentColor || '#00e5ff';
-
-  const fxList = [];
-  if (Array.isArray(cfg.textureEffects)) fxList.push(...cfg.textureEffects);
-  else if (cfg.textureEffect) fxList.push(cfg.textureEffect);
-  else if (Array.isArray(preset.defaultFx)) fxList.push(...preset.defaultFx);
-
-  const maps = generateProceduralMaps(colorHex, secondaryHex, accentHex, fxList, cfg.textureScale, cfg.textureIntensity);
-
-  const params = {
-    color: new THREE.Color(maps ? '#ffffff' : colorHex),
-    metalness: cfg.metalness ?? preset.metalness ?? 0.2,
-    roughness: cfg.roughness ?? preset.roughness ?? 0.4,
-    clearcoat: cfg.clearcoat ?? preset.clearcoat ?? 0,
-    clearcoatRoughness: cfg.clearcoatRoughness ?? preset.clearcoatRoughness ?? 0.1,
-    envMapIntensity: cfg.envMapIntensity ?? preset.envMapIntensity ?? 1.2,
-    wireframe: Boolean(cfg.wireframe),
-  };
-
-  if (maps) {
-    params.map = maps.map;
-    params.bumpMap = maps.bumpMap;
-    params.bumpScale = cfg.bumpScale ?? preset.bumpScale ?? 0.03;
-    params.roughnessMap = maps.roughnessMap;
-    if (maps.emissiveMap) {
-      params.emissive = new THREE.Color(cfg.emissive || accentHex);
-      params.emissiveMap = maps.emissiveMap;
-      params.emissiveIntensity = cfg.emissiveIntensity ?? 1.8;
-    }
-  }
-
-  if (cfg.emissive && !maps?.emissiveMap) {
-    params.emissive = new THREE.Color(cfg.emissive);
-    params.emissiveIntensity = cfg.emissiveIntensity ?? preset.emissiveIntensity ?? 1.5;
-  } else if (preset.emissive && !maps?.emissiveMap) {
-    params.emissive = new THREE.Color(preset.emissive);
-    params.emissiveIntensity = cfg.emissiveIntensity ?? preset.emissiveIntensity ?? 1.5;
-  }
-
-  const trans = cfg.transmission ?? preset.transmission ?? 0;
-  if (trans > 0) {
-    params.transmission = trans;
-    params.ior = cfg.ior ?? preset.ior ?? 1.48;
-    params.thickness = cfg.thickness ?? preset.thickness ?? 0.6;
-    params.transparent = true;
-    params.opacity = cfg.opacity ?? preset.opacity ?? 0.7;
-  } else if ((cfg.opacity ?? preset.opacity ?? 1) < 1) {
-    params.transparent = true;
-    params.opacity = cfg.opacity ?? preset.opacity;
-  }
-
-  const irid = cfg.iridescence ?? preset.iridescence ?? 0;
-  if (irid > 0) {
-    params.iridescence = irid;
-    params.iridescenceIOR = 1.65;
-  }
-
-  return new THREE.MeshPhysicalMaterial(params);
-}
-
-function makeLabelTexture(lbl = {}) {
-  const canvas = document.createElement('canvas');
-  canvas.width = 1024;
-  canvas.height = 512;
-  const ctx = canvas.getContext('2d');
-  if (lbl.bgColor && lbl.bgColor !== 'transparent') {
-    ctx.fillStyle = lbl.bgColor;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-  } else {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-  }
-  const text = lbl.text || 'YOUANDTIK';
-  const color = lbl.color || '#FFFFFF';
-  const accent = lbl.accentColor || CFG.accentColor || '#00E5FF';
-  ctx.save();
-  ctx.translate(512, 256);
-  if (lbl.vertical) ctx.rotate(-Math.PI / 2);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = color;
-  ctx.shadowColor = accent;
-  ctx.shadowBlur = 18;
-  ctx.font = '800 ' + (lbl.fontSize || (lbl.vertical ? 54 : 92)) + 'px "Segoe UI", sans-serif';
-  ctx.fillText(lbl.vertical ? text.split('').join(' ') : text, 0, lbl.subtext ? -26 : 0);
-  if (lbl.subtext) {
-    ctx.shadowBlur = 0;
-    ctx.font = '600 32px "Segoe UI", sans-serif';
-    ctx.fillStyle = accent;
-    ctx.fillText(lbl.subtext, 0, 44);
-  }
-  ctx.restore();
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-const root = new THREE.Group();
-scene.add(root);
-const explodeItems = [];
-
-function registerExplodable(obj, offset) {
-  if (offset && (offset[0] || offset[1] || offset[2])) {
-    explodeItems.push({ obj, base: obj.position.clone(), offset: new THREE.Vector3(...offset) });
-  }
-}
-
-function buildGeometry(p) {
-  const seg = p.radialSegments || 48;
-  switch (p.shape) {
-    case 'box': {
-      const [w, h, d] = p.size || [1, 1, 1];
-      return new THREE.BoxGeometry(w, h, d);
-    }
-    case 'rounded_box': {
-      const [w, h, d] = p.size || [1, 1, 1];
-      return new RoundedBoxGeometry(w, h, d, 4, p.bevel ?? 0.12);
-    }
-    case 'cylinder':
-      return new THREE.CylinderGeometry(p.topRadius ?? p.radius ?? 0.5, p.bottomRadius ?? p.radius ?? 0.5, p.height ?? 1, seg);
-    case 'capsule':
-      return new THREE.CapsuleGeometry(p.radius ?? 0.4, p.height ?? 1.0, 12, seg);
-    case 'sphere':
-      return new THREE.SphereGeometry(p.radius ?? 0.6, seg, Math.round(seg * 0.75));
-    case 'torus':
-      return new THREE.TorusGeometry(p.radius ?? 0.6, p.tubeRadius ?? 0.16, 20, seg);
-    case 'cone':
-      return new THREE.ConeGeometry(p.radius ?? 0.55, p.height ?? 1.2, seg);
-    case 'ring':
-      return new THREE.RingGeometry(p.bottomRadius ?? 0.4, p.radius ?? 0.8, seg);
-    case 'icosahedron':
-      return new THREE.IcosahedronGeometry(p.radius ?? 0.65, p.bevel ?? 0);
-    case 'octahedron':
-      return new THREE.OctahedronGeometry(p.radius ?? 0.65, 0);
-    case 'dodecahedron':
-      return new THREE.DodecahedronGeometry(p.radius ?? 0.65, 0);
-    case 'lathe': {
-      const pts = (p.points || [[0.01,-1],[0.55,-1],[0.58,0.5],[0.42,0.85],[0.38,1.05]]).map(pt => new THREE.Vector2(pt[0], pt[1]));
-      return new THREE.LatheGeometry(pts, seg);
-    }
-    case 'extrude': {
-      const pts = p.points || [[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]];
-      const shape = new THREE.Shape();
-      pts.forEach((pt, idx) => { if (idx === 0) shape.moveTo(pt[0], pt[1]); else shape.lineTo(pt[0], pt[1]); });
-      shape.closePath();
-      const geo = new THREE.ExtrudeGeometry(shape, { depth: p.depth ?? 0.35, bevelEnabled: true, bevelThickness: p.bevel ?? 0.05, bevelSize: p.bevel ?? 0.04, bevelSegments: 3 });
-      geo.center();
-      return geo;
-    }
-    case 'tube': {
-      const pts = (p.points || [[-0.6,0,0],[0,0.6,0],[0.6,0,0]]).map(pt => new THREE.Vector3(pt[0], pt[1] ?? 0, pt[2] ?? 0));
-      const curve = new THREE.CatmullRomCurve3(pts);
-      return new THREE.TubeGeometry(curve, 36, p.tubeRadius ?? 0.08, 16, false);
-    }
-    default:
-      return new THREE.SphereGeometry(0.6, 32, 24);
-  }
-}
-
-function buildPreset(name) {
-  const accent = CFG.accentColor || '#00e5ff';
-  const mainMatCfg = { ...(CFG.material || {}) };
-  const addMesh = (geo, mat, pos = [0, 0, 0], rot = [0, 0, 0], exp = null) => {
-    const m = new THREE.Mesh(geo, mat);
-    m.position.set(...pos);
-    m.rotation.set(rot[0] * Math.PI / 180, rot[1] * Math.PI / 180, rot[2] * Math.PI / 180);
-    m.castShadow = true; m.receiveShadow = true;
-    root.add(m);
-    if (exp) registerExplodable(m, exp);
-    return m;
-  };
-
-  if (name === 'water_bottle') {
-    const profile = [
-      [0.01, -1.55], [0.46, -1.55], [0.58, -1.46], [0.60, -1.28],
-      [0.60, 0.56], [0.57, 0.78], [0.44, 0.98], [0.42, 1.12],
-    ].map(pt => new THREE.Vector2(pt[0], pt[1]));
-    const bodyGeo = new THREE.LatheGeometry(profile, 72);
-    const bodyMat = CFG.showInternalCore
-      ? makeMaterial({ preset: 'tinted_glass', color: mainMatCfg.color || '#0284c7', opacity: 0.42, transmission: 0.72, textureEffects: mainMatCfg.textureEffects })
-      : makeMaterial({ preset: 'matte_obsidian', ...mainMatCfg });
-    const bodyMesh = addMesh(bodyGeo, bodyMat, [0, 0, 0], [0, 0, 0], [0, -0.35, 0]);
-    if (CFG.showInternalCore) {
-      bodyMesh.material.depthWrite = false;
-      bodyMesh.renderOrder = 1;
-    }
-
-    // Internal built-in glowing carbon filter core (visible when showInternalCore=true OR explode_parts!)
-    const filterMat = makeMaterial({ preset: 'brushed_steel', color: '#1e293b', metalness: 0.85, roughness: 0.25 });
-    const glowMat = makeMaterial({ preset: 'emissive_neon', color: accent, emissive: accent, emissiveIntensity: 1.9 });
-    if (CFG.showInternalCore || CFG.animation === 'explode_parts') {
-      addMesh(new THREE.CylinderGeometry(0.24, 0.24, 1.15, 36), filterMat, [0, 0.35, 0], [0, 0, 0], [0, 0.45, 0]);
-      for (const yy of [0.0, 0.35, 0.7]) {
-        addMesh(new THREE.TorusGeometry(0.25, 0.028, 12, 36), glowMat, [0, yy, 0], [90, 0, 0], [0, 0.45, 0]);
+      // Crisp curved brand label decal outside the glass body (never hidden behind transmission!)
+      if (CFG.label?.text) {
+        const useVert = CFG.label.vertical ?? false;
+        const lTex = makeLabelTexture({ ...CFG.label, vertical: useVert, fontSize: useVert ? 64 : 112, bgColor: 'transparent' });
+        lTex.uScale = -1;
+        lTex.uOffset = 1;
+        lTex.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
+        lTex.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
+        const lMat = new BABYLON.StandardMaterial('lblMat', scene);
+        lMat.diffuseTexture = lTex;
+        lMat.emissiveTexture = lTex;
+        lMat.emissiveColor = BABYLON.Color3.White();
+        lMat.diffuseColor = BABYLON.Color3.Black();
+        lMat.specularColor = BABYLON.Color3.Black();
+        lMat.backFaceCulling = true;
+        lMat.useAlphaFromDiffuseTexture = true;
+        const decal = BABYLON.MeshBuilder.CreateCylinder(
+          'label',
+          { diameter: 1.225, height: useVert ? 1.35 : 0.62, tessellation: 64, arc: useVert ? 0.32 : 0.44, openEnded: true },
+          scene
+        );
+        decal.renderingGroupId = CFG.showInternalCore ? 1 : 0;
+        mk(decal, lMat, [0, useVert ? -0.24 : -0.78, 0], [0, useVert ? 32 : 12, 0], [0, -0.32, 0]);
       }
-      addMesh(new THREE.CylinderGeometry(0.05, 0.05, 1.65, 16), makeMaterial({ preset: 'frosted_glass', color: '#7ceeff', opacity: 0.65 }), [0, -0.25, 0], [0, 0, 0], [0, 0.2, 0]);
-    }
-
-    // Stainless collar + cyan status ring
-    addMesh(new THREE.CylinderGeometry(0.45, 0.45, 0.14, 64), makeMaterial({ preset: 'brushed_steel' }), [0, 1.16, 0], [0, 0, 0], [0, 0.75, 0]);
-    addMesh(new THREE.TorusGeometry(0.452, 0.022, 16, 64), glowMat, [0, 1.24, 0], [90, 0, 0], [0, 0.9, 0]);
-
-    // Knurled twist cap + carry loop
-    const cap = addMesh(new THREE.CylinderGeometry(0.44, 0.44, 0.42, 64), makeMaterial({ preset: 'matte_obsidian', textureEffects: ['knurled_metal'], bumpScale: 0.045, textureScale: 2 }), [0, 1.47, 0], [0, 0, 0], [0, 1.35, 0]);
-    const loop = addMesh(new THREE.TorusGeometry(0.32, 0.045, 16, 48, Math.PI), makeMaterial({ preset: 'titanium' }), [0, 1.68, 0], [0, 0, 0], [0, 1.75, 0]);
-    void cap; void loop;
-
-    // Wrapped label decal on front face (MeshBasicMaterial keeps typography razor-sharp outside transmissive glass!)
-    if (CFG.label?.text) {
-      const lTex = makeLabelTexture({ ...CFG.label, vertical: CFG.label.vertical ?? true, bgColor: 'transparent' });
-      const labelGeo = new THREE.CylinderGeometry(0.625, 0.625, 1.55, 64, 1, true, -0.58, 1.16);
-      const lm = addMesh(
-        labelGeo,
-        new THREE.MeshBasicMaterial({
-          map: lTex,
-          transparent: true,
-          depthWrite: false,
-          depthTest: true,
-          side: THREE.FrontSide,
-        }),
-        [0, -0.18, 0],
-        [0, 0, 0],
-        [0, -0.35, 0]
-      );
-      lm.renderOrder = 5;
-    }
-  } else if (name === 'soda_can') {
-    const profile = [[0.01,-1.1],[0.45,-1.1],[0.56,-0.98],[0.58,-0.88],[0.58,0.88],[0.54,1.04],[0.50,1.12],[0.01,1.12]].map(pt => new THREE.Vector2(pt[0], pt[1]));
-    addMesh(new THREE.LatheGeometry(profile, 64), makeMaterial({ preset: 'anodized_aluminum', textureEffects: mainMatCfg.textureEffects || ['brushed_linear', 'condensation_droplets'], ...mainMatCfg }), [0,0,0], [0,0,0], [0,-0.2,0]);
-    addMesh(new THREE.TorusGeometry(0.51, 0.032, 16, 64), makeMaterial({ preset: 'polished_chrome' }), [0,1.12,0], [90,0,0], [0,0.45,0]);
-    addMesh(new THREE.BoxGeometry(0.18, 0.03, 0.34), makeMaterial({ preset: 'polished_chrome' }), [0,1.15,0.06], [0,0,0], [0,0.75,0]);
-    if (CFG.label?.text) {
-      const lTex = makeLabelTexture({ ...CFG.label, bgColor: 'transparent' });
-      addMesh(new THREE.CylinderGeometry(0.585, 0.585, 1.35, 64, 1, true, -1.0, 2.0), new THREE.MeshStandardMaterial({ map: lTex, transparent: true, roughness: 0.22, metalness: 0.65, depthWrite: false }), [0, 0, 0]);
-    }
-  } else if (name === 'smartphone') {
-    addMesh(new RoundedBoxGeometry(1.18, 2.38, 0.14, 6, 0.09), makeMaterial({ preset: 'titanium', ...mainMatCfg }), [0,0,0]);
-    const scrTex = makeLabelTexture({ text: CFG.label?.text || 'HYPOBHO', subtext: CFG.label?.subtext || 'PURE OS', bgColor: '#050c18', color: '#FFFFFF', accentColor: accent, fontSize: 108 });
-    addMesh(new THREE.PlaneGeometry(1.06, 2.24), new THREE.MeshPhysicalMaterial({ map: scrTex, roughness: 0.08, clearcoat: 1.0, emissive: new THREE.Color('#0c2840'), emissiveMap: scrTex, emissiveIntensity: 0.65 }), [0,0,0.073]);
-    addMesh(new RoundedBoxGeometry(0.46, 0.46, 0.05, 3, 0.06), makeMaterial({ preset: 'matte_obsidian' }), [-0.26,0.78,-0.08], [0,0,0], [0,0,-0.4]);
-    for (const [cx, cy] of [[-0.36,0.88],[-0.16,0.88],[-0.36,0.68]]) {
-      addMesh(new THREE.CylinderGeometry(0.085, 0.085, 0.04, 32), makeMaterial({ preset: 'clear_glass', color: '#0ea5e9', metalness: 0.6, roughness: 0.04 }), [cx,cy,-0.115], [90,0,0]);
-    }
-  } else if (name === 'mug') {
-    const profile = [[0.01,-0.82],[0.58,-0.82],[0.64,-0.74],[0.64,0.78],[0.57,0.82],[0.55,-0.68],[0.01,-0.68]].map(pt => new THREE.Vector2(pt[0], pt[1]));
-    addMesh(new THREE.LatheGeometry(profile, 64), makeMaterial({ preset: 'ceramic', ...mainMatCfg }), [0,0,0]);
-    const hPts = [new THREE.Vector3(0.58,0.45,0), new THREE.Vector3(1.06,0.38,0), new THREE.Vector3(1.12,-0.1,0), new THREE.Vector3(0.95,-0.48,0), new THREE.Vector3(0.58,-0.44,0)];
-    addMesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(hPts), 36, 0.095, 18, false), makeMaterial({ preset: 'ceramic', ...mainMatCfg }), [0,0,0]);
-    addMesh(new THREE.CylinderGeometry(0.54, 0.54, 0.06, 48), makeMaterial({ preset: 'water_liquid', color: '#3b2010', roughness: 0.05 }), [0,0.58,0]);
-  } else if (name === 'potion_flask') {
-    const pts = [[0.01,-1.1],[0.48,-1.1],[0.92,-0.55],[0.90,0.05],[0.36,0.65],[0.30,1.2],[0.38,1.26]].map(pt => new THREE.Vector2(pt[0], pt[1]));
-    addMesh(new THREE.LatheGeometry(pts, 64), makeMaterial({ preset: 'clear_glass', ...mainMatCfg }), [0,0,0]);
-    addMesh(new THREE.SphereGeometry(0.76, 48, 36, 0, Math.PI*2, Math.PI*0.32, Math.PI*0.68), makeMaterial({ preset: 'emissive_neon', color: accent, emissive: accent, emissiveIntensity: 1.5, transparent: true, opacity: 0.85 }), [0,-0.32,0]);
-    addMesh(new THREE.CylinderGeometry(0.28, 0.24, 0.38, 32), makeMaterial({ preset: 'wood_oak', color: '#a16207' }), [0,1.28,0], [0,0,0], [0,0.55,0]);
-    addMesh(new THREE.TorusGeometry(0.32, 0.045, 16, 48), makeMaterial({ preset: 'gold' }), [0,1.05,0], [90,0,0]);
-  } else if (name === 'speaker') {
-    addMesh(new RoundedBoxGeometry(1.45, 2.25, 1.05, 5, 0.14), makeMaterial({ preset: 'matte_obsidian', textureEffects: ['dot_matrix'], ...mainMatCfg }), [0,0,0]);
-    addMesh(new THREE.TorusGeometry(0.46, 0.06, 20, 64), makeMaterial({ preset: 'brushed_steel' }), [0,-0.36,0.53]);
-    addMesh(new THREE.TorusGeometry(0.40, 0.025, 16, 64), makeMaterial({ preset: 'emissive_neon', color: accent, emissive: accent, emissiveIntensity: 1.8 }), [0,-0.36,0.55]);
-    addMesh(new THREE.SphereGeometry(0.24, 36, 24), makeMaterial({ preset: 'carbon_fiber' }), [0,-0.36,0.46]);
-    addMesh(new THREE.TorusGeometry(0.24, 0.035, 16, 48), makeMaterial({ preset: 'polished_chrome' }), [0,0.58,0.53]);
-  } else if (name === 'trophy') {
-    const baseMat = makeMaterial({ preset: 'marble', color: '#111827', secondaryColor: '#475569' });
-    const gMat = makeMaterial({ preset: 'gold', ...mainMatCfg });
-    addMesh(new RoundedBoxGeometry(1.25, 0.42, 1.25, 4, 0.05), baseMat, [0,-1.18,0], [0,0,0], [0,-0.45,0]);
-    addMesh(new THREE.CylinderGeometry(0.16, 0.34, 0.72, 48), gMat, [0,-0.62,0]);
-    const cupPts = [[0.01,-0.25],[0.36,-0.12],[0.70,0.45],[0.74,1.02],[0.66,1.05],[0.60,0.48],[0.01,0.0]].map(pt => new THREE.Vector2(pt[0], pt[1]));
-    addMesh(new THREE.LatheGeometry(cupPts, 64), gMat, [0,0.0,0], [0,0,0], [0,0.4,0]);
-    for (const side of [-1, 1]) {
-      const hp = [new THREE.Vector3(side*0.64,0.86,0), new THREE.Vector3(side*1.08,0.75,0), new THREE.Vector3(side*1.02,0.28,0), new THREE.Vector3(side*0.5,0.12,0)];
-      addMesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(hp), 30, 0.055, 14, false), gMat, [0,0,0]);
-    }
-  } else if (name === 'sword') {
-    const bMat = makeMaterial({ preset: 'brushed_steel', ...mainMatCfg });
-    const gMat = makeMaterial({ preset: 'gold' });
-    addMesh(new THREE.ConeGeometry(0.20, 2.25, 4), bMat, [0,0.92,0], [0,45,0], [0,0.4,0]);
-    addMesh(new RoundedBoxGeometry(1.08, 0.14, 0.24, 3, 0.04), gMat, [0,-0.22,0]);
-    addMesh(new THREE.CylinderGeometry(0.085, 0.095, 0.85, 24), makeMaterial({ preset: 'leather' }), [0,-0.7,0]);
-    addMesh(new THREE.OctahedronGeometry(0.18, 0), gMat, [0,-1.18,0], [0,0,0], [0,-0.35,0]);
-  } else if (name === 'planet_ringed') {
-    addMesh(new THREE.SphereGeometry(0.95, 64, 48), makeMaterial({ preset: 'marble', color: '#0ea5e9', secondaryColor: '#0c4a6e', ...mainMatCfg }), [0,0,0]);
-    addMesh(new THREE.TorusGeometry(1.55, 0.05, 8, 96), makeMaterial({ preset: 'holographic', opacity: 0.72, color: accent }), [0,0,0], [74, 18, 0]);
-    addMesh(new THREE.RingGeometry(1.22, 1.92, 96), makeMaterial({ preset: 'frosted_glass', color: accent, opacity: 0.55, side: THREE.DoubleSide }), [0,0,0], [74, 18, 0]);
-    addMesh(new THREE.SphereGeometry(0.18, 32, 24), makeMaterial({ preset: 'polished_chrome' }), [1.85, 0.45, 0.55], [0,0,0], [0.5,0.2,0]);
-  } else if (name === 'gem_crystal') {
-    addMesh(new THREE.OctahedronGeometry(1.05, 0), makeMaterial({ preset: 'ice_crystal', color: accent, ...mainMatCfg }), [0,0,0], [18,22,12]);
-    addMesh(new THREE.OctahedronGeometry(0.45, 0), makeMaterial({ preset: 'emissive_neon', color: accent, emissive: accent, emissiveIntensity: 2.8 }), [0,0,0]);
-    for (let i = 0; i < 4; i++) {
-      const a = (i / 4) * Math.PI * 2;
-      addMesh(new THREE.OctahedronGeometry(0.32, 0), makeMaterial({ preset: 'clear_glass', color: accent }), [Math.cos(a)*0.85, -0.55, Math.sin(a)*0.85], [0, a*57, 25], [Math.cos(a)*0.4, -0.25, Math.sin(a)*0.4]);
-    }
-  } else if (name === 'shield_badge') {
-    const sh = new THREE.Shape();
-    sh.moveTo(0, 1.35); sh.lineTo(1.05, 0.92); sh.bezierCurveTo(1.05,-0.25,0.58,-0.98,0,-1.35); sh.bezierCurveTo(-0.58,-0.98,-1.05,-0.25,-1.05,0.92); sh.closePath();
-    const g = new THREE.ExtrudeGeometry(sh, { depth: 0.28, bevelEnabled: true, bevelThickness: 0.08, bevelSize: 0.06, bevelSegments: 4 });
-    g.center();
-    addMesh(g, makeMaterial({ preset: 'brushed_steel', ...mainMatCfg }), [0,0,0]);
-    if (CFG.label?.text) {
-      const lt = makeLabelTexture({ ...CFG.label, bgColor: 'transparent', fontSize: 132 });
-      addMesh(new THREE.PlaneGeometry(1.4, 0.7), new THREE.MeshStandardMaterial({ map: lt, transparent: true, depthWrite: false }), [0,0.08,0.23]);
+      void body;
+    } else if (name === 'soda_can') {
+      const prof = [[0.01,-1.1],[0.45,-1.1],[0.56,-0.98],[0.58,-0.88],[0.58,0.88],[0.54,1.04],[0.50,1.12],[0.01,1.12]].map(p => new BABYLON.Vector3(p[0],p[1],0));
+      mk(BABYLON.MeshBuilder.CreateLathe('can', { shape: prof, tessellation: 96 }, scene), makeMaterial({ preset: 'anodized_aluminum', textureEffects: mainCfg.textureEffects || ['brushed_linear','condensation_droplets'], ...mainCfg }, 2, 1.3));
+      const chr = makeMaterial({ preset: 'polished_chrome' });
+      mk(BABYLON.MeshBuilder.CreateTorus('canRim', { diameter: 1.02, thickness: 0.055, tessellation: 96 }, scene), chr, [0,1.11,0], [0,0,0], [0,0.45,0]);
+      mk(BABYLON.MeshBuilder.CreateBox('tab', { width: 0.18, height: 0.025, depth: 0.36 }, scene), chr, [0,1.15,0.06], [0,0,0], [0,0.75,0]);
+    } else if (name === 'gem_crystal') {
+      const ice = makeMaterial({ preset: 'ice_crystal', color: mainCfg.color || acc, textureEffects: ['frost_ice'], ...mainCfg });
+      const core = makeMaterial({ preset: 'emissive_neon', color: acc, emissive: acc, emissiveIntensity: 2.8 });
+      mk(BABYLON.MeshBuilder.CreatePolyhedron('gem', { type: 1, size: 0.92 }, scene), ice, [0,0,0], [18,24,10]);
+      mk(BABYLON.MeshBuilder.CreatePolyhedron('gemCore', { type: 1, size: 0.38 }, scene), core, [0,0,0]);
+      for (let i = 0; i < 4; i++) {
+        const a = (i / 4) * Math.PI * 2;
+        mk(BABYLON.MeshBuilder.CreatePolyhedron('shard' + i, { type: 1, size: 0.30 }, scene), ice, [Math.cos(a)*0.82,-0.55,Math.sin(a)*0.82], [20,a*57,28], [Math.cos(a)*0.35,-0.25,Math.sin(a)*0.35]);
+      }
+    } else if (name === 'smartphone') {
+      mk(BABYLON.MeshBuilder.CreateBox('frame', { width: 1.18, height: 2.38, depth: 0.13 }, scene), makeMaterial({ preset: 'titanium', ...mainCfg }));
+      const scrTex = makeLabelTexture({ text: CFG.label?.text || 'HYPOBHO', subtext: CFG.label?.subtext || 'PURE OS', bgColor: '#050c18', color: '#FFFFFF', accentColor: acc, fontSize: 108 });
+      const sm = new BABYLON.StandardMaterial('scr', scene); sm.emissiveTexture = scrTex; sm.diffuseTexture = scrTex;
+      mk(BABYLON.MeshBuilder.CreatePlane('screen', { width: 1.08, height: 2.24 }, scene), sm, [0,0,-0.068]);
+      mk(BABYLON.MeshBuilder.CreateBox('camBump', { width: 0.48, height: 0.48, depth: 0.05 }, scene), makeMaterial({ preset: 'matte_obsidian' }), [-0.26,0.78,0.08], [0,0,0], [0,0,0.4]);
+      for (const [cx,cy] of [[-0.36,0.88],[-0.16,0.88],[-0.36,0.68]]) {
+        mk(BABYLON.MeshBuilder.CreateCylinder('lens', { diameter: 0.17, height: 0.04, tessellation: 36 }, scene), makeMaterial({ preset: 'clear_glass', color: '#0ea5e9' }), [cx,cy,0.115], [90,0,0]);
+      }
+    } else if (name === 'mug') {
+      const prof = [[0.01,-0.82],[0.58,-0.82],[0.64,-0.74],[0.64,0.78],[0.57,0.82],[0.55,-0.68],[0.01,-0.68]].map(p => new BABYLON.Vector3(p[0],p[1],0));
+      const cm = makeMaterial({ preset: 'ceramic', ...mainCfg });
+      mk(BABYLON.MeshBuilder.CreateLathe('mug', { shape: prof, tessellation: 72 }, scene), cm);
+      const hp = [new BABYLON.Vector3(0.58,0.45,0), new BABYLON.Vector3(1.06,0.36,0), new BABYLON.Vector3(1.12,-0.1,0), new BABYLON.Vector3(0.95,-0.46,0), new BABYLON.Vector3(0.58,-0.42,0)];
+      mk(BABYLON.MeshBuilder.CreateTube('handle', { path: hp, radius: 0.09, tessellation: 24, cap: BABYLON.Mesh.CAP_ALL }, scene), cm);
+      mk(BABYLON.MeshBuilder.CreateCylinder('coffee', { diameter: 1.08, height: 0.06, tessellation: 48 }, scene), makeMaterial({ preset: 'water_liquid', color: '#3b2010' }), [0,0.58,0]);
+    } else if (name === 'trophy') {
+      const g = makeMaterial({ preset: 'gold', ...mainCfg });
+      mk(BABYLON.MeshBuilder.CreateBox('base', { width: 1.25, height: 0.42, depth: 1.25 }, scene), makeMaterial({ preset: 'marble', color: '#111827' }), [0,-1.18,0], [0,0,0], [0,-0.45,0]);
+      mk(BABYLON.MeshBuilder.CreateCylinder('stem', { diameterTop: 0.32, diameterBottom: 0.68, height: 0.72, tessellation: 64 }, scene), g, [0,-0.62,0]);
+      const cup = [[0.01,-0.25],[0.36,-0.12],[0.70,0.45],[0.74,1.02],[0.66,1.05],[0.60,0.48],[0.01,0]].map(p => new BABYLON.Vector3(p[0],p[1],0));
+      mk(BABYLON.MeshBuilder.CreateLathe('cup', { shape: cup, tessellation: 72 }, scene), g, [0,0,0], [0,0,0], [0,0.4,0]);
+    } else if (name === 'planet_ringed') {
+      mk(BABYLON.MeshBuilder.CreateSphere('planet', { diameter: 1.9, segments: 64 }, scene), makeMaterial({ preset: 'marble', color: '#0ea5e9', secondaryColor: '#0c4a6e', ...mainCfg }));
+      mk(BABYLON.MeshBuilder.CreateTorus('ring', { diameter: 3.1, thickness: 0.14, tessellation: 96 }, scene), makeMaterial({ preset: 'holographic', color: acc, opacity: 0.8 }), [0,0,0], [18,12,0]);
+      mk(BABYLON.MeshBuilder.CreateSphere('moon', { diameter: 0.36, segments: 32 }, scene), makeMaterial({ preset: 'polished_chrome' }), [1.85,0.45,0.4]);
+    } else {
+      mk(BABYLON.MeshBuilder.CreateSphere('hero', { diameter: 1.8, segments: 64 }, scene), makeMaterial({ preset: 'brushed_steel', ...mainCfg }));
     }
   }
-}
 
-let customAnimate = null;
+  function buildPart(p) {
+    const seg = p.radialSegments || 48;
+    let m;
+    switch (p.shape) {
+      case 'box':
+      case 'rounded_box': {
+        const [w, h, d] = p.size || [1, 1, 1];
+        m = BABYLON.MeshBuilder.CreateBox(p.name || 'box', { width: w, height: h, depth: d }, scene);
+        break;
+      }
+      case 'cylinder':
+        m = BABYLON.MeshBuilder.CreateCylinder(p.name || 'cyl', { diameterTop: (p.topRadius ?? p.radius ?? 0.5) * 2, diameterBottom: (p.bottomRadius ?? p.radius ?? 0.5) * 2, height: p.height ?? 1, tessellation: seg }, scene);
+        break;
+      case 'capsule':
+        m = BABYLON.MeshBuilder.CreateCapsule(p.name || 'cap', { radius: p.radius ?? 0.4, height: (p.height ?? 1.0) + (p.radius ?? 0.4) * 2, tessellation: seg }, scene);
+        break;
+      case 'sphere':
+        m = BABYLON.MeshBuilder.CreateSphere(p.name || 'sph', { diameter: (p.radius ?? 0.6) * 2, segments: seg }, scene);
+        break;
+      case 'torus':
+        m = BABYLON.MeshBuilder.CreateTorus(p.name || 'tor', { diameter: (p.radius ?? 0.6) * 2, thickness: (p.tubeRadius ?? 0.16) * 2, tessellation: seg }, scene);
+        break;
+      case 'cone':
+        m = BABYLON.MeshBuilder.CreateCylinder(p.name || 'cone', { diameterTop: 0, diameterBottom: (p.radius ?? 0.55) * 2, height: p.height ?? 1.2, tessellation: seg }, scene);
+        break;
+      case 'lathe': {
+        const pts = (p.points || [[0.01,-1],[0.55,-1],[0.58,0.5],[0.42,0.85],[0.38,1.05]]).map(pt => new BABYLON.Vector3(pt[0], pt[1], 0));
+        m = BABYLON.MeshBuilder.CreateLathe(p.name || 'lathe', { shape: pts, tessellation: seg }, scene);
+        break;
+      }
+      case 'tube': {
+        const pts = (p.points || [[-0.6,0,0],[0,0.6,0],[0.6,0,0]]).map(pt => new BABYLON.Vector3(pt[0], pt[1] ?? 0, pt[2] ?? 0));
+        m = BABYLON.MeshBuilder.CreateTube(p.name || 'tube', { path: pts, radius: p.tubeRadius ?? 0.08, tessellation: 24, cap: BABYLON.Mesh.CAP_ALL }, scene);
+        break;
+      }
+      case 'icosahedron':
+        m = BABYLON.MeshBuilder.CreatePolyhedron(p.name || 'ico', { type: 3, size: p.radius ?? 0.65 }, scene);
+        break;
+      case 'octahedron':
+        m = BABYLON.MeshBuilder.CreatePolyhedron(p.name || 'oct', { type: 1, size: p.radius ?? 0.65 }, scene);
+        break;
+      case 'dodecahedron':
+        m = BABYLON.MeshBuilder.CreatePolyhedron(p.name || 'dod', { type: 2, size: p.radius ?? 0.65 }, scene);
+        break;
+      default:
+        m = BABYLON.MeshBuilder.CreateSphere(p.name || 'sph', { diameter: 1.2, segments: seg }, scene);
+    }
+    m.material = makeMaterial({ ...(CFG.material || {}), ...(p.material || {}) });
+    if (p.position) m.position.set(...p.position);
+    if (p.rotationDeg) m.rotation.set(p.rotationDeg[0]*Math.PI/180, p.rotationDeg[1]*Math.PI/180, p.rotationDeg[2]*Math.PI/180);
+    if (p.scale) m.scaling.set(...p.scale);
+    m.parent = root;
+    if (p.explodeOffset) regExp(m, p.explodeOffset);
+  }
 
-async function initScene() {
-  if (CFG.modelPathUrl) {
-    const ext = (CFG.modelExt || '').toLowerCase();
-    const loaded = await new Promise((resolve, reject) => {
-      if (ext === '.obj') {
-        new OBJLoader().load(CFG.modelPathUrl, resolve, undefined, reject);
+  let customAnimate = null;
+  try {
+    if (CFG.modelPathUrl) {
+      const res = await BABYLON.SceneLoader.ImportMeshAsync('', '/input-model/', CFG.modelFileName, scene);
+      const ovMat = CFG.material && Object.keys(CFG.material).length > 0 ? makeMaterial(CFG.material) : null;
+      for (const m of res.meshes) {
+        if (!m.parent && m !== root) m.parent = root;
+        if (ovMat && m.getTotalVertices && m.getTotalVertices() > 0) m.material = ovMat;
+      }
+    } else if (CFG.customJs) {
+      const fn = new Function('ctx', CFG.customJs);
+      const ret = await fn({ BABYLON, scene, root, makeMaterial, makeLabelTexture, params: CFG.params || {}, accentColor: CFG.accentColor || '#00e5ff' });
+      if (typeof ret === 'function') customAnimate = ret;
+    } else if (Array.isArray(CFG.parts) && CFG.parts.length > 0) {
+      for (const p of CFG.parts) buildPart(p);
+    } else {
+      buildPreset(CFG.preset || 'water_bottle');
+    }
+
+    // Auto-frame camera cleanly to bounding box of root children!
+    const bounds = root.getHierarchyBoundingVectors(true);
+    const size = bounds.max.subtract(bounds.min);
+    const center = bounds.min.add(size.scale(0.5));
+    const maxDim = Math.max(size.y, size.x, 1.2);
+    const dist = CFG.cameraDistance || (maxDim * 2.35 + Math.max(size.z * 0.4, 0.5));
+    camera.target = center;
+    camera.radius = dist;
+    window.__fitDist = dist;
+    window.__fitTarget = center;
+
+    window.__exportGlbUpload = async () => {
+      const glb = await BABYLON.GLTF2Export.GLBAsync(scene, 'model', {
+        shouldExportNode: (node) => node === root || (node.isDescendantOf && node.isDescendantOf(root)),
+      });
+      const blob = glb.glTFFiles['model.glb'];
+      if (!blob) throw new Error('GLBAsync produced no model.glb buffer');
+      const r = await fetch('/__upload_glb', { method: 'POST', body: blob });
+      if (!r.ok) throw new Error('GLB upload failed: ' + r.status);
+      return blob.size;
+    };
+
+    window.__setAngle = (yawRad, pitchRad = 0) => {
+      for (const ex of explodeItems) ex.mesh.position.copyFrom(ex.base);
+      root.position.set(0, 0, 0);
+      root.rotation.set(pitchRad, yawRad, 0);
+      camera.radius = window.__fitDist;
+      camera.target = window.__fitTarget;
+      scene.render();
+    };
+
+    window.__setTime = (tSec, frame, totalFrames) => {
+      const p = totalFrames > 1 ? frame / (totalFrames - 1) : 0;
+      const mode = CFG.animation || 'turntable_360';
+      root.scaling.set(1, 1, 1);
+      root.position.set(0, 0, 0);
+      root.rotation.set(0, 0, 0);
+      for (const ex of explodeItems) ex.mesh.position.copyFrom(ex.base);
+
+      if (mode === 'turntable_360') {
+        root.rotation.y = p * Math.PI * 2;
+        root.position.y = Math.sin(p * Math.PI * 2) * 0.05;
+      } else if (mode === 'hero_float') {
+        root.rotation.y = -0.35 + Math.sin(tSec * 0.9) * 0.35;
+        root.rotation.x = Math.sin(tSec * 0.65) * 0.07;
+        root.position.y = Math.sin(tSec * 1.8) * 0.12;
+      } else if (mode === 'pendulum') {
+        root.rotation.y = Math.sin(p * Math.PI * 2) * 0.68;
+      } else if (mode === 'reveal_zoom') {
+        const e = 1 - Math.pow(1 - Math.min(1, p * 1.6), 3);
+        root.scaling.setAll(0.62 + 0.38 * e);
+        root.rotation.y = (1 - e) * -1.4 + p * 0.5;
+      } else if (mode === 'pulse_glow') {
+        root.rotation.y = p * Math.PI * 0.7;
+        root.scaling.setAll(1 + Math.sin(tSec * 4.2) * 0.045);
+      } else if (mode === 'explode_parts') {
+        const e = Math.sin(p * Math.PI);
+        root.rotation.y = -0.42 + p * 1.05;
+        for (const ex of explodeItems) ex.mesh.position.copyFrom(ex.base.add(ex.off.scale(e)));
       } else {
-        fetch(CFG.modelPathUrl)
-          .then(r => { if (!r.ok) throw new Error('Model fetch HTTP ' + r.status); return r.arrayBuffer(); })
-          .then(buf => new GLTFLoader().parse(buf, '', (g) => resolve(g.scene), reject))
-          .catch(reject);
+        root.rotation.y = -0.38;
       }
-    });
-    // Center & normalize imported model to fit ~2.4 units tall
-    const box = new THREE.Box3().setFromObject(loaded);
-    const size = box.getSize(new THREE.Vector3());
-    const center = box.getCenter(new THREE.Vector3());
-    const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-    const scale = 2.45 / maxDim;
-    loaded.position.sub(center).multiplyScalar(scale);
-    loaded.scale.multiplyScalar(scale);
-    if (CFG.material && Object.keys(CFG.material).length > 0) {
-      const ovMat = makeMaterial(CFG.material);
-      loaded.traverse((n) => { if (n.isMesh) { n.material = ovMat; n.castShadow = true; n.receiveShadow = true; } });
-    }
-    root.add(loaded);
-  } else if (CFG.customJs) {
-    const fn = new Function('ctx', CFG.customJs);
-    const ret = await fn({
-      THREE, scene, root, makeMaterial, makeLabelTexture,
-      helpers: { RoundedBoxGeometry, rng },
-      params: CFG.params || {},
-      accentColor: CFG.accentColor || '#00e5ff',
-    });
-    if (typeof ret === 'function') customAnimate = ret;
-  } else if (Array.isArray(CFG.parts) && CFG.parts.length > 0) {
-    for (const p of CFG.parts) {
-      const geo = buildGeometry(p);
-      const mat = makeMaterial({ ...(CFG.material || {}), ...(p.material || {}) });
-      const mesh = new THREE.Mesh(geo, mat);
-      if (p.position) mesh.position.set(...p.position);
-      if (p.rotationDeg) mesh.rotation.set(p.rotationDeg[0]*Math.PI/180, p.rotationDeg[1]*Math.PI/180, p.rotationDeg[2]*Math.PI/180);
-      if (p.scale) mesh.scale.set(...p.scale);
-      mesh.castShadow = true; mesh.receiveShadow = true;
-      if (p.name) mesh.name = p.name;
-      root.add(mesh);
-      if (p.explodeOffset) registerExplodable(mesh, p.explodeOffset);
-      if (p.label?.text) {
-        const lt = makeLabelTexture({ ...p.label, bgColor: p.label.bgColor || 'transparent' });
-        const decal = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.55), new THREE.MeshStandardMaterial({ map: lt, transparent: true, depthWrite: false }));
-        decal.position.set(0, 0, (p.radius ?? 0.55) + 0.02);
-        mesh.add(decal);
-      }
-    }
-  } else {
-    buildPreset(CFG.preset || 'water_bottle');
+      if (customAnimate) customAnimate(tSec, p);
+      scene.render();
+    };
+
+    window.__setTime(0, 0, 1);
+    await scene.whenReadyAsync();
+    scene.render();
+    scene.render();
+    window.__ready = true;
+  } catch (err) {
+    window.__initError = (err && (err.stack || err.message)) || String(err);
   }
-
-  // Auto-fit camera distance when caller did not specify cameraDistance so tall models/loops never crop!
-  if (!CFG.cameraDistance) {
-    const b = new THREE.Box3().setFromObject(root);
-    const sz = b.getSize(new THREE.Vector3());
-    const ctr = b.getCenter(new THREE.Vector3());
-    const maxY = Math.max(sz.y, 1.2);
-    const maxX = Math.max(sz.x, 1.2);
-    const vFov = (camera.fov * Math.PI) / 180;
-    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
-    const distY = (maxY / 2) / Math.tan(vFov / 2);
-    const distX = (maxX / 2) / Math.tan(hFov / 2);
-    const fitDist = Math.max(4.6, Math.max(distY, distX) * 1.42 + Math.max(sz.z * 0.5, 0.5));
-    camera.position.set(0, ctr.y + fitDist * 0.08, fitDist);
-    camera.lookAt(0, ctr.y, 0);
-    window.__fitDist = fitDist;
-    window.__fitCenterY = ctr.y;
-  }
-
-  // Optional soft shadow receiver floor for opaque studio shots
-  if (!isTransparent && CFG.lighting !== 'clean_flat') {
-    const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(24, 24),
-      new THREE.ShadowMaterial({ opacity: 0.28 })
-    );
-    floor.rotation.x = -Math.PI / 2;
-    floor.position.y = -1.65;
-    floor.receiveShadow = true;
-    scene.add(floor);
-  }
-}
-
-window.__exportGlbBase64 = async () => {
-  const exporter = new GLTFExporter();
-  const ab = await exporter.parseAsync(root, { binary: true });
-  const bytes = new Uint8Array(ab);
-  let bin = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-};
-
-window.__setAngle = (yawRad, pitchRad = 0) => {
-  const cy = window.__fitCenterY ?? 0;
-  const dist = window.__fitDist ?? camDist;
-  root.rotation.set(pitchRad, yawRad, 0);
-  root.position.set(0, 0, 0);
-  camera.position.set(0, cy + (window.__fitDist ? dist * 0.08 : camHeight), dist);
-  camera.lookAt(0, cy, 0);
-  renderer.render(scene, camera);
-};
-
-window.__setTime = (tSec, frame, totalFrames) => {
-  const p = totalFrames > 1 ? frame / (totalFrames - 1) : 0;
-  const mode = CFG.animation || 'turntable_360';
-  root.scale.set(1, 1, 1);
-  root.position.set(0, 0, 0);
-  root.rotation.set(0, 0, 0);
-  for (const ex of explodeItems) ex.obj.position.copy(ex.base);
-
-  if (mode === 'turntable_360') {
-    root.rotation.y = p * Math.PI * 2;
-    root.position.y = Math.sin(p * Math.PI * 2) * 0.06;
-  } else if (mode === 'hero_float') {
-    root.rotation.y = -0.35 + Math.sin(tSec * 0.9) * 0.35;
-    root.rotation.x = Math.sin(tSec * 0.65) * 0.08;
-    root.position.y = Math.sin(tSec * 1.8) * 0.14;
-  } else if (mode === 'pendulum') {
-    root.rotation.y = Math.sin(p * Math.PI * 2) * 0.68;
-  } else if (mode === 'reveal_zoom') {
-    const e = 1 - Math.pow(1 - Math.min(1, p * 1.6), 3);
-    root.scale.setScalar(0.6 + 0.4 * e);
-    root.rotation.y = (1 - e) * -1.4 + p * 0.5;
-  } else if (mode === 'pulse_glow') {
-    root.rotation.y = p * Math.PI * 0.7;
-    const sc = 1 + Math.sin(tSec * 4.2) * 0.045;
-    root.scale.setScalar(sc);
-  } else if (mode === 'explode_parts') {
-    const e = Math.sin(p * Math.PI);
-    root.rotation.y = -0.45 + p * 1.1;
-    for (const ex of explodeItems) {
-      ex.obj.position.copy(ex.base).addScaledVector(ex.offset, e);
-    }
-  } else {
-    root.rotation.y = -0.38;
-  }
-
-  if (customAnimate) customAnimate(tSec, p);
-  renderer.render(scene, camera);
-};
-
-try {
-  await initScene();
-  window.__setTime(0, 0, 1);
-  window.__ready = true;
-} catch (err) {
-  window.__initError = (err && (err.stack || err.message)) || String(err);
-}
+})();
 </script>
 </body>
 </html>`;
@@ -1070,6 +953,8 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
   outputPath: string;
   previewSheetPath?: string;
   glbPath?: string;
+  engineUsed: 'babylon' | 'blender';
+  blenderVersion?: string;
   format: string;
   width: number;
   height: number;
@@ -1078,55 +963,93 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
   framesRendered: number;
   hasAlpha: boolean;
 }> {
+  const chosenEngine =
+    input.engine === 'blender'
+      ? 'blender'
+      : input.engine === 'babylon'
+      ? 'babylon'
+      : input.blenderScript || (input.modelPath && /\.(blend|fbx)$/i.test(input.modelPath))
+      ? 'blender'
+      : 'babylon';
+
+  if (chosenEngine === 'blender') {
+    const res = await renderWithBlender({
+      preset: input.preset,
+      modelPath: input.modelPath,
+      blenderScript: input.blenderScript,
+      color: input.material?.color,
+      accentColor: input.accentColor,
+      materialPreset: input.material?.preset,
+      showInternalCore: input.showInternalCore,
+      textureEffect: input.material?.textureEffect || input.material?.textureEffects?.[0],
+      lighting: input.lighting,
+      animation:
+        input.animation === 'explode_parts' || input.animation === 'hero_float' || input.animation === 'static_still'
+          ? input.animation
+          : 'turntable_360',
+      renderEngine: input.renderEngine || 'EEVEE',
+      samples: input.samples,
+      durationSec: input.durationSec,
+      fps: input.fps,
+      width: input.width,
+      height: input.height,
+      outputFormat: input.outputFormat,
+      backgroundColor: input.backgroundColor,
+      exportGlb: input.exportGlb,
+      createPreviewSheet: input.createPreviewSheet,
+      outputFileName: input.outputFileName,
+      outputPath: input.outputPath,
+    });
+    return { ...res, engineUsed: 'blender' };
+  }
+
   const binary = detectChromiumBrowser();
   if (!binary) {
-    throw new Error('No Chromium browser found to render 3D models. Run YouAndTik dependency setup or install Chrome/Edge.');
+    const bInfo = detectBlender();
+    if (bInfo.available) {
+      throw new Error('No Chromium browser found for Babylon.js. Pass engine="blender" or install Chrome/Edge.');
+    }
+    throw new Error('No Chromium browser found to render Babylon.js 3D models.');
   }
-  const threeRoot = resolveThreeRoot();
+
+  const babylonFiles = resolveBabylonDirs();
   const ffmpeg = await requireFfmpeg();
 
   const outFmt = input.outputFormat ?? 'webm_alpha';
   const isStill = outFmt === 'png' || outFmt === 'png_alpha';
-  const width = Math.max(128, Math.min(3840, Math.round(input.width ?? (isStill ? 1080 : 1080))));
-  const height = Math.max(128, Math.min(3840, Math.round(input.height ?? (isStill ? 1080 : 1920))));
+  const width = Math.max(128, Math.min(3840, Math.round(input.width ?? (isStill ? 1024 : 1080))));
+  const height = Math.max(128, Math.min(3840, Math.round(input.height ?? (isStill ? 1024 : 1920))));
   const fps = isStill ? 1 : Math.max(12, Math.min(60, Math.round(input.fps ?? 30)));
   const durationSec = isStill ? 0 : Math.max(0.5, Math.min(20, input.durationSec ?? 3.5));
   const totalFrames = isStill ? 1 : Math.max(2, Math.round(durationSec * fps));
-  const ext =
-    outFmt === 'png' || outFmt === 'png_alpha'
-      ? '.png'
-      : outFmt === 'mov_alpha'
-      ? '.mov'
-      : outFmt === 'mp4'
-      ? '.mp4'
-      : '.webm';
+  const ext = isStill ? '.png' : outFmt === 'mov_alpha' ? '.mov' : outFmt === 'mp4' ? '.mp4' : '.webm';
 
   let resolvedModelPath: string | undefined;
-  let modelPathUrl: string | undefined;
-  let modelExt: string | undefined;
+  let modelFileName: string | undefined;
   if (input.modelPath) {
     resolvedModelPath = path.resolve(input.modelPath);
-    if (!fs.existsSync(resolvedModelPath)) {
-      throw new Error(`3D model file not found: ${resolvedModelPath}`);
+    if (!fs.existsSync(resolvedModelPath)) throw new Error(`3D model file not found: ${resolvedModelPath}`);
+    const modelExt = path.extname(resolvedModelPath).toLowerCase();
+    if (modelExt === '.blend' || modelExt === '.fbx') {
+      throw new Error(`${modelExt} requires engine="blender" in create_3d_model (or use render_with_blender).`);
     }
-    modelExt = path.extname(resolvedModelPath).toLowerCase();
     if (!['.glb', '.gltf', '.obj'].includes(modelExt)) {
-      throw new Error(`Unsupported 3D model format "${modelExt}". Use .glb, .gltf, or .obj.`);
+      throw new Error(`Unsupported 3D model format "${modelExt}". Use .glb, .gltf, .obj, or .blend/.fbx with Blender.`);
     }
-    modelPathUrl = `/input-model/${encodeURIComponent(path.basename(resolvedModelPath))}`;
+    modelFileName = path.basename(resolvedModelPath);
   }
 
   const outDir = getStudioSubdir('models');
-  const labelStem = input.preset || (resolvedModelPath ? path.basename(resolvedModelPath, modelExt) : 'custom-3d');
-  const fileName = safeFileName(input.outputFileName || `model-${labelStem}-${Date.now()}${ext}`, ext);
+  const stem = input.preset || (modelFileName ? path.basename(modelFileName, path.extname(modelFileName)) : 'babylon-3d');
+  const fileName = safeFileName(input.outputFileName || `model-${stem}-${Date.now()}${ext}`, ext);
   const outputPath = input.outputPath ? path.resolve(input.outputPath) : path.join(outDir, fileName);
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
 
   const cfgPayload = {
     preset: input.preset,
     parts: input.parts,
-    modelPathUrl,
-    modelExt,
+    modelPathUrl: resolvedModelPath ? `/input-model/${encodeURIComponent(modelFileName!)}` : undefined,
+    modelFileName,
     customJs: input.customJs,
     params: input.params,
     material: input.material,
@@ -1140,52 +1063,59 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
     outputFormat: outFmt,
     backgroundColor: input.backgroundColor,
     cameraDistance: input.cameraDistance,
-    cameraHeight: input.cameraHeight,
     fov: input.fov,
   };
 
-  const html = buildModelStudioHtml(JSON.stringify(cfgPayload).replace(/</g, '\\u003c'));
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-3d-'));
+  const html = buildBabylonStudioHtml(JSON.stringify(cfgPayload).replace(/</g, '\\u003c'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-babylon-'));
 
-  logEvent('info', 'vfx', 'model3d_start', `Rendering 3D model "${labelStem}" (${width}x${height}, ${outFmt}${isStill ? '' : `, ${totalFrames}f @ ${fps}fps`})...`, {
-    preset: input.preset,
-    outputFormat: outFmt,
-    lighting: input.lighting || 'studio_dark',
-    animation: cfgPayload.animation,
-  });
+  logEvent('info', 'vfx', 'model3d_start', `Rendering Babylon.js 3D "${stem}" (${width}x${height}, ${outFmt}${isStill ? '' : `, ${totalFrames}f @ ${fps}fps`})...`);
 
-  // Serve HTML, bundled Three.js, and optional local .glb/.gltf/.obj over an ephemeral loopback server
-  // (fast zero-CDP-overhead streaming, real same-origin CORS, works for huge Blender GLB files, 100% offline!)
-  const safeThreeRoot = path.resolve(threeRoot) + path.sep;
+  let glbPath: string | undefined;
+  let glbTargetPath: string | undefined;
+  if (input.exportGlb) {
+    glbTargetPath = path.join(outDir, `${path.basename(outputPath, ext)}.glb`);
+  }
   const assetServer = http.createServer((req, res) => {
     const reqPath = (req.url || '/').split('?')[0];
+    if (reqPath === '/__upload_glb' && req.method === 'POST' && glbTargetPath) {
+      const ws = fs.createWriteStream(glbTargetPath);
+      req.pipe(ws);
+      ws.on('finish', () => {
+        glbPath = glbTargetPath;
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+      });
+      ws.on('error', (err) => {
+        res.writeHead(500);
+        res.end(err.message);
+      });
+      return;
+    }
     if (reqPath === '/' || reqPath === '/index.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(html);
       return;
     }
-    if (reqPath.startsWith('/three/')) {
-      const rel = decodeURIComponent(reqPath.slice('/three/'.length));
-      const target = path.resolve(threeRoot, rel);
-      if (!target.startsWith(safeThreeRoot) || !fs.existsSync(target) || fs.statSync(target).isDirectory()) {
-        res.writeHead(404);
-        res.end('Not found');
-        return;
-      }
-      res.writeHead(200, {
-        'Content-Type': target.endsWith('.js') ? 'application/javascript; charset=utf-8' : 'application/octet-stream',
-        'Cache-Control': 'no-store',
-      });
-      fs.createReadStream(target).pipe(res);
+    if (reqPath === '/babylon/babylon.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      fs.createReadStream(babylonFiles.core).pipe(res);
+      return;
+    }
+    if (reqPath === '/babylon/babylonjs.loaders.min.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      fs.createReadStream(babylonFiles.loaders).pipe(res);
+      return;
+    }
+    if (reqPath === '/babylon/babylonjs.serializers.min.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      fs.createReadStream(babylonFiles.serializers).pipe(res);
       return;
     }
     if (resolvedModelPath && reqPath.startsWith('/input-model/')) {
-      const ct = modelExt === '.glb' ? 'model/gltf-binary' : modelExt === '.gltf' ? 'model/gltf+json' : 'text/plain';
-      res.writeHead(200, {
-        'Content-Type': ct,
-        'Content-Length': fs.statSync(resolvedModelPath).size,
-        'Cache-Control': 'no-store',
-      });
+      const extLow = path.extname(resolvedModelPath).toLowerCase();
+      const ct = extLow === '.glb' ? 'model/gltf-binary' : extLow === '.gltf' ? 'model/gltf+json' : 'text/plain';
+      res.writeHead(200, { 'Content-Type': ct, 'Content-Length': fs.statSync(resolvedModelPath).size });
       fs.createReadStream(resolvedModelPath).pipe(res);
       return;
     }
@@ -1197,8 +1127,8 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
     assetServer.on('error', reject);
     assetServer.listen(0, '127.0.0.1', () => resolve());
   });
-  const serverAddr = assetServer.address();
-  const baseUrl = `http://127.0.0.1:${typeof serverAddr === 'object' && serverAddr ? serverAddr.port : 0}`;
+  const addr = assetServer.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
 
   const browser = await chromium.launch({
     executablePath: binary.path,
@@ -1206,7 +1136,6 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--headless=new', '--ignore-gpu-blocklist', '--enable-webgl'],
   });
 
-  let glbPath: string | undefined;
   let previewSheetPath: string | undefined;
 
   try {
@@ -1214,96 +1143,75 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
     const page = await context.newPage();
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
-    page.on('console', (m) => {
-      if (m.type() === 'error') errors.push(m.text());
-    });
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('crash', () => errors.push('Browser tab crashed'));
 
-    // Block all non-loopback network requests so rendering stays 100% offline.
     await page.route(/^https?:\/\//, (route) => {
-      const url = route.request().url();
-      if (url.startsWith(baseUrl)) return route.continue();
+      if (route.request().url().startsWith(baseUrl)) return route.continue();
       return route.abort();
     });
 
-    // Surface top-level async init errors explicitly instead of silently timing out!
     await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(
-      () => Boolean((window as unknown as { __ready?: boolean; __initError?: string }).__ready || (window as unknown as { __initError?: string }).__initError),
+      () => {
+        const w = window as unknown as { __ready?: boolean; __setTime?: unknown; __initError?: string };
+        return Boolean((w.__ready && typeof w.__setTime === 'function') || w.__initError);
+      },
       undefined,
       { timeout: 60_000 }
     ).catch(() => {
-      throw new Error(`3D scene timed out during initialization. Errors: ${errors.join(' | ') || '(none)'}`);
+      throw new Error(`Babylon.js scene timed out. Errors: ${errors.join(' | ') || '(none)'}`);
     });
     const initErr = await page.evaluate(() => (window as unknown as { __initError?: string }).__initError);
-    if (initErr) {
-      throw new Error(`3D scene error: ${initErr}`);
-    }
+    if (initErr) throw new Error(`Babylon.js scene error: ${initErr}`);
 
     const omitBg = outFmt === 'png_alpha' || outFmt === 'webm_alpha' || outFmt === 'mov_alpha';
-
     if (isStill) {
+      await page.evaluate(() => {
+        const w = window as unknown as { __setTime: (a: number, b: number, c: number) => void };
+        w.__setTime(0, 0, 1);
+      });
       await page.screenshot({ path: outputPath, omitBackground: omitBg });
     } else {
       for (let i = 0; i < totalFrames; i++) {
-        const tSec = i / fps;
         await page.evaluate(
-          ({ t, f, total }) => {
-            (window as unknown as { __setTime: (a: number, b: number, c: number) => void }).__setTime(t, f, total);
-          },
-          { t: tSec, f: i, total: totalFrames }
+          ({ t, f, total }) => { (window as unknown as { __setTime: (a: number, b: number, c: number) => void }).__setTime(t, f, total); },
+          { t: i / fps, f: i, total: totalFrames }
         );
         await page.screenshot({ path: path.join(tmpDir, `frame_${String(i).padStart(5, '0')}.png`), omitBackground: omitBg });
       }
     }
 
-    // Optional 4-angle QA preview contact sheet (front, 3/4 right, back, left-elevated)
     if (input.createPreviewSheet !== false) {
-      const angles: Array<[number, number]> = [
-        [0, 0.08],
-        [Math.PI * 0.35, 0.14],
-        [Math.PI, 0.08],
-        [-Math.PI * 0.45, 0.32],
-      ];
-      const anglePaths: string[] = [];
+      const angles: Array<[number, number]> = [[0, 0.08], [Math.PI * 0.28, 0.14], [Math.PI * 0.5, 0.08], [-Math.PI * 0.35, 0.45]];
+      const angPaths: string[] = [];
       for (let a = 0; a < angles.length; a++) {
-        await page.evaluate(
-          ({ yaw, pitch }) => {
-            (window as unknown as { __setAngle: (y: number, p: number) => void }).__setAngle(yaw, pitch);
-          },
-          { yaw: angles[a][0], pitch: angles[a][1] }
-        );
+        await page.evaluate(({ y, p }) => { (window as unknown as { __setAngle: (y: number, p: number) => void }).__setAngle(y, p); }, { y: angles[a][0], p: angles[a][1] });
         const ap = path.join(tmpDir, `angle_${a}.png`);
         await page.screenshot({ path: ap, omitBackground: omitBg });
-        anglePaths.push(ap);
+        angPaths.push(ap);
       }
       const pOut = path.join(getStudioSubdir('frames'), `${path.basename(outputPath, ext)}-angles.png`);
       const fi: string[] = [];
-      for (const ap of anglePaths) fi.push('-i', ap);
+      for (const ap of angPaths) fi.push('-i', ap);
       const pr = await runCommand(
         ffmpeg,
         [
-          '-y',
-          ...fi,
-          '-filter_complex',
-          anglePaths
-            .map((_, i) => `color=c=#141418:s=360x360[bg${i}];[${i}:v]scale=360:360:force_original_aspect_ratio=decrease[fg${i}];[bg${i}][fg${i}]overlay=(W-w)/2:(H-h)/2[t${i}]`)
-            .join(';') + ';[t0][t1][t2][t3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[sheet]',
-          '-map', '[sheet]',
-          '-frames:v', '1',
-          pOut,
+          '-y', ...fi, '-filter_complex',
+          angPaths.map((_, i) => `color=c=#141418:s=360x360[bg${i}];[${i}:v]scale=360:360:force_original_aspect_ratio=decrease[fg${i}];[bg${i}][fg${i}]overlay=(W-w)/2:(H-h)/2[t${i}]`).join(';') + ';[t0][t1][t2][t3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[sheet]',
+          '-map', '[sheet]', '-frames:v', '1', pOut,
         ],
         30_000
       );
       if (pr.code === 0 && fs.existsSync(pOut)) previewSheetPath = pOut;
     }
 
-    // Optional real binary .glb export for Blender/Roblox/Unity/Windows 3D Viewer!
     if (input.exportGlb) {
-      const b64 = await page.evaluate(async () => {
-        return (window as unknown as { __exportGlbBase64: () => Promise<string> }).__exportGlbBase64();
+      await page.evaluate(async () => {
+        await (window as unknown as { __exportGlbUpload: () => Promise<number> }).__exportGlbUpload();
+      }).catch((err) => {
+        throw new Error(`GLB export failed (${errors.join(' | ') || 'no console error'}): ${err instanceof Error ? err.message : String(err)}`);
       });
-      glbPath = path.join(outDir, `${path.basename(outputPath, ext)}.glb`);
-      fs.writeFileSync(glbPath, Buffer.from(b64, 'base64'));
     }
   } finally {
     await browser.close();
@@ -1314,46 +1222,23 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
     if (!isStill) {
       const pattern = path.join(tmpDir, 'frame_%05d.png');
       const args = ['-y', '-framerate', String(fps), '-i', pattern];
-      if (outFmt === 'mov_alpha') {
-        args.push('-c:v', 'qtrle', '-pix_fmt', 'argb', outputPath);
-      } else if (outFmt === 'mp4') {
+      if (outFmt === 'mov_alpha') args.push('-c:v', 'qtrle', '-pix_fmt', 'argb', outputPath);
+      else if (outFmt === 'mp4') {
         const bg = (input.backgroundColor || '#05080f').replace('#', '');
-        args.push(
-          '-f', 'lavfi', '-t', String(durationSec), '-i', `color=c=0x${bg}:s=${width}x${height}:r=${fps}`,
-          '-filter_complex', '[1:v][0:v]overlay=0:0,format=yuv420p[outv]',
-          '-map', '[outv]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-movflags', '+faststart',
-          outputPath
-        );
+        args.push('-f', 'lavfi', '-t', String(durationSec), '-i', `color=c=0x${bg}:s=${width}x${height}:r=${fps}`, '-filter_complex', '[1:v][0:v]overlay=0:0,format=yuv420p[outv]', '-map', '[outv]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-movflags', '+faststart', outputPath);
       } else {
-        args.push(
-          '-c:v', 'libvpx-vp9',
-          '-pix_fmt', 'yuva420p',
-          '-deadline', 'good',
-          '-cpu-used', '4',
-          '-row-mt', '1',
-          '-threads', '0',
-          '-crf', '22',
-          '-b:v', '0',
-          '-auto-alt-ref', '0',
-          outputPath
-        );
+        args.push('-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-deadline', 'good', '-cpu-used', '4', '-row-mt', '1', '-threads', '0', '-crf', '22', '-b:v', '0', '-auto-alt-ref', '0', outputPath);
       }
       const enc = await runCommand(ffmpeg, args, 180_000);
-      if (enc.code !== 0) {
-        throw new Error(`FFmpeg 3D encode failed: ${enc.stderr.slice(-800)}`);
-      }
+      if (enc.code !== 0) throw new Error(`FFmpeg Babylon encode failed: ${enc.stderr.slice(-800)}`);
     }
 
-    logEvent('success', 'vfx', 'model3d_complete', `Created 3D model ${path.basename(outputPath)}${glbPath ? ' + .glb export' : ''}.`, {
-      outputPath,
-      glbPath,
-      previewSheetPath,
-    });
-
+    logEvent('success', 'vfx', 'model3d_complete', `Created Babylon.js 3D model ${path.basename(outputPath)}${glbPath ? ' + .glb export' : ''}.`);
     return {
       outputPath,
       previewSheetPath,
       glbPath,
+      engineUsed: 'babylon',
       format: outFmt,
       width,
       height,

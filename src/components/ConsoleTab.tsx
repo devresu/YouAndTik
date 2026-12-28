@@ -167,7 +167,7 @@ export function ConsoleTab({
           <div className="mt-3 flex items-baseline justify-between gap-3">
             <div>
               <div className="text-2xl font-semibold tracking-tight text-white">
-                {selfTestResult?.ok ? `${selfTestResult.tools.length} tools` : '37 tools'}
+                {selfTestResult?.ok ? `${selfTestResult.tools.length} tools` : '38 tools'}
               </div>
               <div className="mt-0.5 text-xs text-zinc-500">
                 {selfTestResult
@@ -250,8 +250,13 @@ export function ConsoleTab({
               VFX {status?.detectedBrowser ? status.detectedBrowser.name : 'Off'}
             </span>
             <span className="rounded border border-ink-700 bg-ink-950 px-1.5 py-0.5 text-zinc-300">
-              3D {deps?.items.find((i) => i.id === 'three')?.ok ? 'OK' : 'Off'}
+              3D {deps?.items.find((i) => i.id === 'babylon')?.ok ? 'Babylon' : 'Off'}
             </span>
+            {deps?.items.find((i) => i.id === 'blender')?.ok && (
+              <span className="rounded border border-ink-700 bg-ink-950 px-1.5 py-0.5 text-zinc-300">
+                Blender OK
+              </span>
+            )}
             <button
               type="button"
               onClick={() => setShowDeps((v) => !v)}

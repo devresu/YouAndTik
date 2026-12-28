@@ -30,6 +30,7 @@ import {
   listCustomEffects,
   renderCustomEffect,
 } from './core/fx-library.js';
+import { detectBlender, renderWithBlender } from './core/blender.js';
 import { create3DModel } from './core/model3d.js';
 import { saveReactionAsset, searchMedia, searchSfx } from './core/media-search.js';
 import { scanLongFootage } from './core/scanner.js';
@@ -131,7 +132,7 @@ const captionOptionsSchema = z.object({
 
 const server = new McpServer({
   name: 'youandtik',
-  version: '2.5.0',
+  version: '3.0.0',
 });
 
 /* ---------------- 1. Accounts & System ---------------- */
@@ -330,7 +331,7 @@ server.tool(
 
 server.tool(
   'search_media',
-  'Search funny reaction emojis, transparent PNG stickers, memes, and images across your local reactions folder, built-in 618x618 transparent OpenMoji pack (goofy, freaky, skull, shocked, mind_blown, clown, nerd, eyes, fire, crying, etc.), Giphy (when GIPHY_API_KEY is set), and Openverse Images (free, zero API key). Supports download=true AND removeBackground=true (Pillow edge flood-fill) so stickers float cleanly over clips in edit_video!',
+  'Search funny reaction emojis, transparent PNG stickers, memes, and images across your local reactions folder, built-in transparent Twemoji pack (goofy, freaky, skull, shocked, mind_blown, clown, nerd, eyes, fire, crying, etc.), Giphy (when GIPHY_API_KEY is set), and Openverse Images (free, zero API key). Supports download=true AND removeBackground=true (Pillow edge flood-fill) so stickers float cleanly over clips in edit_video!',
   {
     query: z.string().min(1).describe('e.g. "goofy", "freaky", "skull", "shocked", "clown", "water bottle"'),
     kind: z.enum(['any', 'emoji', 'image', 'sticker']).default('any'),
@@ -989,8 +990,21 @@ const labelDecalSchema = z.object({
 
 server.tool(
   'create_3d_model',
-  'Create, color, texture, animate, and render REAL offline PBR 3D models using bundled Three.js (zero CDN). Supports 11 multi-part presets (water_bottle, soda_can, smartphone, mug, potion_flask, speaker, trophy, sword, planet_ringed, gem_crystal, shield_badge), custom multi-part assemblies ("parts" with box, rounded_box, cylinder, capsule, sphere, torus, cone, lathe, extrude, tube, ring, polyhedra), importing .glb/.gltf/.obj ("modelPath"), OR full custom Three.js code ("customJs"). Features 26 PBR material presets (brushed_steel, polished_chrome, matte_obsidian, titanium, gold, copper, rose_gold, glossy_plastic, matte_plastic, clear_glass, frosted_glass, water_liquid, ice_crystal, carbon_fiber, rubber, leather, wood_oak, marble, ceramic, holographic, emissive_neon, etc.), 18 stackable procedural texture effects (condensation_droplets, brushed_linear, carbon_weave, hex_grid, knurled_metal, scratched_wear, frost_ice, rust_patina, marble_veins, wood_grain, glowing_circuits, etc.), wrapped label decals, 9 studio lighting rigs, 7 animations (turntable_360, hero_float, explode_parts, etc.), PNG/WebM/MOV alpha output, 4-angle QA preview sheet, and real .glb export!',
+  'Create, color, texture, animate, and render studio-grade offline PBR 3D models using bundled Babylon.js 9.40 (ACES tone mapping, procedural softbox IBL, FXAA, bloom) OR optional real Blender (EEVEE / Cycles) via engine="blender". Supports multi-part presets (water_bottle with cutaway internal filter core, soda_can, smartphone, mug, trophy, planet_ringed, gem_crystal), custom multi-part assemblies ("parts"), importing .glb/.gltf/.obj (plus .blend/.fbx with Blender), raw Babylon.js ("customJs"), or raw bpy ("blenderScript"). Includes 26 PBR material presets, 18 stackable 1024x1024 procedural texture effects, wrapped label decals, 9 studio lighting rigs, 7 animations, PNG/WebM/MOV alpha output, 4-angle QA preview sheet, and real .glb export.',
   {
+    engine: z
+      .enum(['auto', 'babylon', 'blender'])
+      .optional()
+      .describe('Rendering backend: "babylon" (fast offline WebGL PBR + bloom), "blender" (real Blender EEVEE/Cycles), or "auto" (uses Blender for .blend/.fbx/blenderScript, else Babylon.js)'),
+    renderEngine: z
+      .enum(['EEVEE', 'CYCLES'])
+      .optional()
+      .describe('When engine="blender": choose EEVEE (fast) or CYCLES (raytraced)'),
+    samples: z.number().int().min(8).max(256).optional().describe('Render sample count when engine="blender"'),
+    blenderScript: z
+      .string()
+      .optional()
+      .describe('Optional raw bpy Python body executed inside Blender with { bpy, root, make_pbr_mat, create_lathe_object, math, Vector }'),
     preset: z
       .enum([
         'water_bottle',
@@ -1049,7 +1063,7 @@ server.tool(
     customJs: z
       .string()
       .optional()
-      .describe('Raw Three.js JS body receiving ctx = { THREE, scene, root, makeMaterial, makeLabelTexture, helpers, params, accentColor }. May return (tSec, progress) => void.'),
+      .describe('Raw Babylon.js JS body receiving ctx = { BABYLON, scene, root, makeMaterial, makeLabelTexture, params, accentColor }. May return (tSec, progress) => void.'),
     params: z.record(z.union([z.string(), z.number(), z.boolean()])).optional(),
     material: materialConfigSchema.optional().describe('Global PBR material & stacked procedural texture effects'),
     accentColor: z.string().optional(),
@@ -1090,6 +1104,73 @@ server.tool(
       return okJson(await create3DModel(params));
     } catch (err) {
       logEvent('error', 'vfx', 'model3d_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'render_with_blender',
+  'Render photorealistic 3D models and animations directly using locally installed Blender (EEVEE or Cycles, Principled BSDF PBR + procedural Voronoi/Noise/Checker bump nodes, 3-point softbox AREA lighting, AgX color management). Supports built-in presets (water_bottle, gem_crystal, soda_can), importing .blend/.glb/.gltf/.obj/.fbx files, or running custom bpy Python scripts. Exports transparent PNG/WebM/MOV alpha, MP4, optional .glb, and a 4-angle QA preview sheet.',
+  {
+    preset: z.enum(['water_bottle', 'gem_crystal', 'soda_can']).optional(),
+    modelPath: z.string().optional().describe('Path to a .blend, .glb, .gltf, .obj, or .fbx file'),
+    blenderScript: z
+      .string()
+      .optional()
+      .describe('Optional raw bpy Python script with { bpy, root, make_pbr_mat, create_lathe_object, math, Vector }'),
+    color: z.string().optional().describe('Hex base color e.g. #0b4f82'),
+    accentColor: z.string().optional().describe('Hex accent/rim/LED color e.g. #00e5ff'),
+    materialPreset: z
+      .enum([
+        'brushed_steel',
+        'polished_chrome',
+        'titanium',
+        'anodized_aluminum',
+        'gold',
+        'copper',
+        'rose_gold',
+        'matte_obsidian',
+        'glossy_plastic',
+        'matte_plastic',
+        'clear_glass',
+        'tinted_glass',
+        'frosted_glass',
+        'water_liquid',
+        'ice_crystal',
+        'carbon_fiber',
+        'ceramic',
+        'emissive_neon',
+      ])
+      .optional(),
+    showInternalCore: z.boolean().optional().describe('For water_bottle: cutaway glass shell revealing internal filter core'),
+    textureEffect: z
+      .enum(['none', 'brushed_linear', 'condensation_droplets', 'frost_ice', 'scratched_wear', 'carbon_weave', 'noise_grain'])
+      .optional(),
+    lighting: z.enum(['studio_dark', 'studio_bright', 'golden_hour', 'cyber_neon']).optional(),
+    animation: z.enum(['turntable_360', 'hero_float', 'explode_parts', 'static_still']).optional(),
+    renderEngine: z.enum(['EEVEE', 'CYCLES']).default('EEVEE'),
+    samples: z.number().int().min(8).max(256).optional(),
+    durationSec: z.number().min(0.5).max(20).optional(),
+    fps: z.number().int().min(12).max(60).optional(),
+    width: z.number().int().min(128).max(3840).optional(),
+    height: z.number().int().min(128).max(3840).optional(),
+    outputFormat: z.enum(['png_alpha', 'png', 'webm_alpha', 'mov_alpha', 'mp4']).default('png_alpha'),
+    backgroundColor: z.string().optional(),
+    exportGlb: z.boolean().default(false),
+    createPreviewSheet: z.boolean().default(true),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      const info = detectBlender();
+      if (!info.available) {
+        return errJson('Blender is not installed on this machine. Install Blender (https://www.blender.org) or use engine="babylon" in create_3d_model.');
+      }
+      return okJson(await renderWithBlender(params));
+    } catch (err) {
+      logEvent('error', 'vfx', 'blender_error', err instanceof Error ? err.message : String(err));
       return errJson(err);
     }
   }
@@ -1491,7 +1572,7 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.5 (37 tools).');
+  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v3.0 (38 tools).');
 }
 
 main().catch((err) => {

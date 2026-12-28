@@ -9,7 +9,7 @@ Push-Location $McpSrc
 npm run build
 Pop-Location
 
-Write-Host "==> Staging trimmed Windows mcp-server (including FFmpeg, FFprobe, Playwright, Three.js) into $StageDir..." -ForegroundColor White
+Write-Host "==> Staging trimmed Windows mcp-server (including FFmpeg, FFprobe, Playwright, Babylon.js) into $StageDir..." -ForegroundColor White
 if (Test-Path $StageDir) {
   Remove-Item -Recurse -Force $StageDir
 }
@@ -38,11 +38,13 @@ foreach ($unused in @('darwin', 'linux', 'win32\ia32')) {
   if (Test-Path $p) { Remove-Item -Recurse -Force $p }
 }
 
-# Verify every required runtime artifact for SFX, VFX, 3D models, and editing is present!
+# Verify every required runtime artifact for SFX, VFX, Babylon.js 3D, and editing is present!
 $requiredFiles = @(
   (Join-Path $StageDir 'dist\index.js'),
   (Join-Path $StageDir 'dist\bridge.js'),
-  (Join-Path $StageDir 'node_modules\three\build\three.module.js'),
+  (Join-Path $StageDir 'node_modules\babylonjs\babylon.js'),
+  (Join-Path $StageDir 'node_modules\babylonjs-loaders\babylonjs.loaders.min.js'),
+  (Join-Path $StageDir 'node_modules\babylonjs-serializers\babylonjs.serializers.min.js'),
   (Join-Path $StageDir 'node_modules\ffmpeg-static\ffmpeg.exe'),
   (Join-Path $StageDir 'node_modules\ffprobe-static\bin\win32\x64\ffprobe.exe'),
   (Join-Path $StageDir 'node_modules\playwright-core\cli.js'),

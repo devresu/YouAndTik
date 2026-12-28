@@ -5,7 +5,7 @@ description: Record screen/webcam/mic, analyze music beats, generate neural voic
 
 # YouAndTik Studio Workflow
 
-Use the `youandtik` MCP server tools (37 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
+Use the `youandtik` MCP server tools (38 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
 
 ## Recommended End-to-End Pipeline
 
@@ -21,7 +21,7 @@ Use the `youandtik` MCP server tools (37 tools) to handle real video production 
 3. **Create audio & timed narration**
    - **Voiceover:** call `generate_voiceover` (auto-selects ElevenLabs / OpenAI `gpt-4o-mini-tts` if keys are in `.env`, else upgraded native `en-US-BrianNeural` + natural sentence breath pauses + FFmpeg `studio_broadcast` vocal mastering EQ/de-ess/compressor!). Keep returned `audioPath` and `transcriptPath` (`.words.json`).
    - **Huge SFX Library & Music:** call `generate_audio` (`45` offline procedural SFX including `vine_boom`, `airhorn`, `record_scratch`, `dramatic_dun`, `sad_trombone`, `boing`, `bonk`, `cash_register`, `level_up`, `laser_zap`, `glass_shatter`, `explosion`, `water_drop`, `splash`, etc. + `7` music beds), OR call `search_sfx` to search & download real CC sound effects across your local `sfx_library`, Freesound (if `FREESOUND_API_KEY`), and free Openverse Audio!
-   - **Reaction Images, Funny Emojis & Memes:** call `search_media` (searches local `reactions` folder, built-in 618×618 transparent OpenMoji pack for moods like `goofy`, `freaky`, `skull`, `shocked`, `clown`, `nerd`, `eyes`, `fire`, optional Giphy, and free Openverse Images). Pass `download=true` and `removeBackground=true` to strip solid borders into clean transparent PNG stickers, then overlay them in `edit_video` using `motion: "pop_in" | "bounce" | "shake_funny"`! Use `save_reaction_asset` to save custom user stickers/SFX permanently.
+   - **Reaction Images, Funny Emojis & Memes:** call `search_media` (searches local `reactions` folder, built-in transparent Twemoji CDN pack for moods like `goofy`, `freaky`, `skull`, `shocked`, `clown`, `nerd`, `eyes`, `fire`, optional Giphy, and free Openverse Images). Pass `download=true` and `removeBackground=true` to strip solid borders into clean transparent PNG stickers, then overlay them in `edit_video` using `motion: "pop_in" | "bounce" | "shake_funny"`! Use `save_reaction_asset` to save custom user stickers/SFX permanently.
    - Use `mix_audio_tracks` when you need standalone audio stems with sidechain ducking and `-14 LUFS` normalization.
 
 4. **Craft reusable custom effects OR render VFX, shaders & beat-reactive motion graphics**
@@ -33,15 +33,10 @@ Use the `youandtik` MCP server tools (37 tools) to handle real video production 
      - Call `list_custom_effects` to browse saved effects before authoring duplicates.
      - Call `render_custom_effect` to render any saved effect with overridden `params`, optional `audioPath` beat reactivity, `motionBlurSamples`, or (for `ffmpeg_filter`) `inputVideoPath`.
      - Call `delete_custom_effect` to remove an effect and its preview image.
-   - **Real Offline 3D PBR Models (`create_3d_model`):**
-     - Build, color, texture, animate, and render 3D models using bundled **Three.js** (100% offline, zero CDN):
-       - **11 multi-part presets:** `water_bottle` (supports `showInternalCore: true` cutaway glowing filter!), `soda_can`, `smartphone`, `mug`, `potion_flask`, `speaker`, `trophy`, `sword`, `planet_ringed`, `gem_crystal`, `shield_badge`.
-       - **Custom assemblies (`parts`):** `box`, `rounded_box`, `cylinder`, `capsule`, `sphere`, `torus`, `cone`, `lathe`, `extrude`, `tube`, `ring`, `icosahedron`, `octahedron`, `dodecahedron` + `explodeOffset`.
-       - **Import & re-texture (`modelPath`):** `.glb`, `.gltf`, or `.obj`.
-       - **Full custom Three.js (`customJs`):** receives `{ THREE, scene, root, makeMaterial, makeLabelTexture, helpers, params, accentColor }` and may return `(tSec, progress) => void`.
-       - **26 PBR materials:** `brushed_steel`, `polished_chrome`, `matte_obsidian`, `anodized_aluminum`, `titanium`, `gold`, `copper`, `rose_gold`, `glossy_plastic`, `matte_plastic`, `soft_touch_silicone`, `clear_glass`, `frosted_glass`, `tinted_glass`, `water_liquid`, `ice_crystal`, `carbon_fiber`, `matte_rubber`, `leather`, `wood_oak`, `concrete`, `marble`, `ceramic`, `velvet_fabric`, `holographic`, `emissive_neon`.
-       - **18 stackable procedural texture effects (`textureEffects`):** `brushed_linear`, `carbon_weave`, `hex_grid`, `knurled_metal`, `scratched_wear`, `condensation_droplets`, `frost_ice`, `rust_patina`, `marble_veins`, `wood_grain`, `noise_grain`, `striped_bands`, `gradient_fade`, `grid_cyber`, `hammered_metal`, `dot_matrix`, `glowing_circuits`.
-       - **Decals (`label`), 9 studio lighting rigs, 7 animations (`turntable_360`, `hero_float`, `pendulum`, `reveal_zoom`, `pulse_glow`, `explode_parts`, `static_still`), `png_alpha`/`webm_alpha`/`mov_alpha`/`mp4`, 4-angle QA contact sheet, and `exportGlb: true`!**
+   - **Real Offline 3D PBR Models (`create_3d_model` & `render_with_blender`):**
+     - **Babylon.js 9.40 (default, 100% offline):** studio-grade PBR with ACES tone mapping, procedural softbox IBL, FXAA, and bloom. Supports multi-part presets (`water_bottle` with `showInternalCore: true` cutaway glowing filter, `soda_can`, `smartphone`, `mug`, `trophy`, `planet_ringed`, `gem_crystal`), custom multi-part `parts`, `.glb`/`.gltf`/`.obj` import, and raw `customJs` receiving `{ BABYLON, scene, root, makeMaterial, makeLabelTexture, params, accentColor }`.
+     - **Optional Blender Headless (`engine="blender"` or `render_with_blender`):** runs locally installed Blender (`EEVEE` or `CYCLES`, Principled BSDF PBR + Voronoi/Noise/Checker procedural bump nodes, 3-point softbox AREA lights, AgX color management). Supports `water_bottle`, `gem_crystal`, `soda_can`, importing `.blend`/`.glb`/`.gltf`/`.obj`/`.fbx`, or custom `blenderScript` (`bpy`).
+     - **26 PBR materials**, **18 stackable 1024×1024 procedural texture effects (`textureEffects`)**, wrapped labels (`label`), 9 studio lighting rigs, 7 animations (`turntable_360`, `hero_float`, `pendulum`, `reveal_zoom`, `pulse_glow`, `explode_parts`, `static_still`), `png_alpha`/`webm_alpha`/`mov_alpha`/`mp4`, 4-angle QA contact sheet, and `exportGlb: true`.
    - Call `analyze_audio_beats` on music/voice tracks to get exact BPM, `beatTimesSec`, and `strongDropsSec`.
    - Call `create_vfx_animation` to render deterministic one-off alpha-transparent `.webm` (`webm_alpha`) or `.mov` (`mov_alpha`) overlays (automatically produces a 4-frame `previewSheetPath` so you can visually inspect your VFX!):
      - **19 built-in presets:** `subscribe_callout`, `lower_third`, `title_card`, `countdown`, `particles_burst`, `embers_float`, `speed_lines`, `shockwave_ring`, `glitch_bars`, `lightning_strike`, `lens_flare_sweep`, `audio_reactor`, `kinetic_hook`, `callout_arrow`, `chapter_card`, `animated_chart`, `confetti_cannon`, `matrix_rain`, `like_comment_share`.

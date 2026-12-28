@@ -29,8 +29,7 @@ export interface SearchMediaResultItem {
   transparent?: boolean;
 }
 
-// High-res transparent Twemoji PNG codes (CDN serves crisp 72x72 SVG/PNG — we use GitHub jsDelivr twemoji SVG->PNG or direct OpenMoji 618x618 transparent PNG!)
-// OpenMoji 618x618 PNGs are CC-BY-SA 4.0, clean transparent backgrounds, crisp at 1080p!
+// High-res transparent Twemoji PNG codes (CC-BY-4.0, verified HTTP 200 on jsDelivr CDN)
 const EMOJI_REACTION_MAP: Array<{ keys: string[]; code: string; name: string }> = [
   { keys: ['goofy', 'zany', 'crazy', 'silly', 'derp'], code: '1F92A', name: 'Zany Face' },
   { keys: ['freaky', 'wild', 'tongue', 'drool'], code: '1F924', name: 'Drooling Face' },
@@ -81,7 +80,7 @@ async function fetchJsonWithTimeout<T>(url: string, headers: Record<string, stri
   try {
     const res = await fetch(url, {
       headers: {
-        'User-Agent': 'YouAndTik-Studio/2.5 (https://github.com/devresu/YouAndTik)',
+        'User-Agent': 'YouAndTik-Studio/3.0 (https://github.com/devresu/YouAndTik)',
         ...headers,
       },
       signal: controller.signal,
@@ -99,7 +98,7 @@ async function downloadBinary(url: string, destPath: string, maxBytes = 40 * 102
   const timer = setTimeout(() => controller.abort(), 30_000);
   try {
     const res = await fetch(url, {
-      headers: { 'User-Agent': 'YouAndTik-Studio/2.5' },
+      headers: { 'User-Agent': 'YouAndTik-Studio/3.0' },
       redirect: 'follow',
       signal: controller.signal,
     });
@@ -393,9 +392,9 @@ export async function searchMedia(input: {
     }
   }
 
-  // 2. High-res transparent OpenMoji 618x618 PNG reaction stickers (free CC-BY-SA 4.0, zero white box!)
+  // 2. Transparent Twemoji PNG reaction stickers (free CC-BY-4.0, zero white box, verified HTTP 200)
   if (kind === 'any' || kind === 'emoji' || kind === 'sticker') {
-    sourcesChecked.push('openmoji_png');
+    sourcesChecked.push('twemoji_png');
     for (const em of EMOJI_REACTION_MAP) {
       const hit = em.keys.some((k) => qLower.includes(k) || qTerms.some((t) => k.includes(t)));
       if (!hit) continue;
@@ -403,11 +402,11 @@ export async function searchMedia(input: {
         index: results.length,
         title: `${em.name} (Transparent Emoji)`,
         source: 'emoji_pack',
-        width: 618,
-        height: 618,
-        license: 'CC-BY-SA-4.0 (OpenMoji)',
-        author: 'OpenMoji',
-        downloadUrl: `https://cdn.jsdelivr.net/npm/openmoji@15.1.0/color/618x618/${em.code}.png`,
+        width: 72,
+        height: 72,
+        license: 'CC-BY-4.0 (Twemoji)',
+        author: 'Twemoji',
+        downloadUrl: `https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72/${em.code.toLowerCase()}.png`,
         transparent: true,
       });
       if (results.length >= limit) break;

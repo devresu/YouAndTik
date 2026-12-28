@@ -239,9 +239,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
   const lines: string[] = [];
 
-  for (const grp of groups) {
+  for (let gi = 0; gi < groups.length; gi++) {
+    const grp = groups[gi];
+    const nextGrp = groups[gi + 1];
     const gStart = grp[0].startMs / 1000;
-    const gEnd = Math.max(gStart + 0.25, grp[grp.length - 1].endMs / 1000 + 0.08);
+    const rawEnd = Math.max(gStart + 0.25, grp[grp.length - 1].endMs / 1000 + 0.06);
+    // Clamp strictly before the next caption group so two phrases NEVER overlap/double-draw (e.g. neon_glow!)
+    const gEnd = nextGrp ? Math.max(gStart + 0.08, Math.min(rawEnd, nextGrp[0].startMs / 1000 - 0.01)) : rawEnd;
     const displayWord = (w: WordTimestamp) => escapeAssText(uppercase ? w.text.toUpperCase() : w.text);
 
     if (preset === 'hormozi_pop') {

@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { detectBlender } from './blender.js';
 import { detectChromiumBrowser } from './browser.js';
 import { resolveExecutable, resolvePython, runCommand } from './media-bin.js';
 import { logEvent } from './store.js';
 
 export interface DependencyCheck {
-  id: 'ffmpeg' | 'ffprobe' | 'three' | 'sfx_engine' | 'node' | 'chromium' | 'python' | 'edge_tts' | 'vb_cable';
+  id: 'ffmpeg' | 'ffprobe' | 'babylon' | 'blender' | 'sfx_engine' | 'node' | 'chromium' | 'python' | 'edge_tts' | 'vb_cable';
   label: string;
   category: string;
   ok: boolean;
@@ -34,20 +35,19 @@ function findInstallScriptPath(): string | undefined {
   return candidates.find((p) => fs.existsSync(p));
 }
 
-function checkThreeBundled(): { ok: boolean; detail: string } {
+function checkBabylonBundled(): { ok: boolean; detail: string } {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    path.resolve(here, '../../node_modules/three'),
-    path.resolve(process.cwd(), 'mcp-server/node_modules/three'),
+    path.resolve(here, '../../node_modules/babylonjs'),
+    path.resolve(process.cwd(), 'mcp-server/node_modules/babylonjs'),
   ];
   for (const dir of candidates) {
-    const mod = path.join(dir, 'build', 'three.module.js');
-    if (fs.existsSync(mod)) {
+    if (fs.existsSync(path.join(dir, 'babylon.js'))) {
       try {
         const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as { version?: string };
-        return { ok: true, detail: `v${pkg.version || 'bundled'} (offline PBR + GLB)` };
+        return { ok: true, detail: `v${pkg.version || 'bundled'} (offline PBR + Bloom + GLB)` };
       } catch {
-        return { ok: true, detail: 'Bundled (offline PBR + GLB)' };
+        return { ok: true, detail: 'Bundled (offline PBR + Bloom + GLB)' };
       }
     }
   }
@@ -83,24 +83,37 @@ export async function checkAllDependencies(): Promise<DependenciesReport> {
     detail: ffprobe ? `${ffprobe.source} (${path.basename(ffprobe.path)})` : 'Missing bundled FFprobe binary',
   });
 
-  // 3. Three.js 3D Engine
-  const three = checkThreeBundled();
+  // 3. Babylon.js 3D Engine
+  const babylon = checkBabylonBundled();
   items.push({
-    id: 'three',
-    label: 'Three.js 3D Engine',
-    category: '3D Models & Textures',
-    ok: three.ok,
+    id: 'babylon',
+    label: 'Babylon.js 3D Engine',
+    category: '3D Models, Bloom & PBR',
+    ok: babylon.ok,
     required: true,
     bundled: true,
     autoInstallable: false,
-    detail: three.detail,
+    detail: babylon.detail,
+  });
+
+  // 3b. Optional Blender (for photoreal EEVEE / Cycles renders & .blend/.fbx files!)
+  const blender = detectBlender();
+  items.push({
+    id: 'blender',
+    label: 'Blender (Optional)',
+    category: 'Photoreal Cycles/EEVEE 3D',
+    ok: blender.available,
+    required: false,
+    bundled: false,
+    autoInstallable: false,
+    detail: blender.available ? `Blender ${blender.version} ready` : 'Optional: install Blender for photoreal EEVEE/Cycles renders',
   });
 
   // 4. Built-in SFX & Music Synth
   items.push({
     id: 'sfx_engine',
     label: 'SFX & Music Synth',
-    category: '15 SFX + 7 Music Presets',
+    category: '45 SFX + 7 Music Presets',
     ok: true,
     required: true,
     bundled: true,
