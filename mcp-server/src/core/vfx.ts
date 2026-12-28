@@ -453,9 +453,12 @@ window.__setTime(0, 0, 1, null);
 
 function buildPresetHtml(input: CreateVfxInput, width: number, height: number): string {
   const accent = input.accentColor || '#FFFFFF';
-  const title = escapeHtml(input.title || 'YOUR TITLE');
-  const subtitle = escapeHtml(input.subtitle || '');
-  const handle = escapeHtml(input.handle || '@channel');
+  const rawTitle = input.title || 'YOUR TITLE';
+  const rawSubtitle = input.subtitle || '';
+  const rawHandle = input.handle || '@channel';
+  const title = escapeHtml(rawTitle);
+  const subtitle = escapeHtml(rawSubtitle);
+  const handle = escapeHtml(rawHandle);
 
   if (input.preset === 'custom_shader') {
     const frag = input.fragmentShader?.trim() || SHADER_TEMPLATES[input.shaderTemplate || 'plasma'];
@@ -518,6 +521,8 @@ const ACCENT = ${JSON.stringify(accent)};
 const TITLE = ${JSON.stringify(title)};
 const SUBTITLE = ${JSON.stringify(subtitle)};
 const HANDLE = ${JSON.stringify(handle)};
+const RAW_TITLE = ${JSON.stringify(rawTitle)};
+const RAW_SUBTITLE = ${JSON.stringify(rawSubtitle)};
 const CHAPTER = ${JSON.stringify(chapterNum)};
 const TARGET_X = ${targetX}, TARGET_Y = ${targetY};
 const CHART = ${JSON.stringify(chartData)};
@@ -770,7 +775,7 @@ window.__setTime = (t, frame, total, audio) => {
     ctx.restore();
   } else if (PRESET === 'kinetic_hook') {
     const col = ACCENT === '#FFFFFF' ? '#FFE500' : ACCENT;
-    window.YTVFX.kineticText(ctx, TITLE, W / 2, H / 2 - (SUBTITLE ? 36 : 0), t, {
+    window.YTVFX.kineticText(ctx, RAW_TITLE, W / 2, H / 2 - (RAW_SUBTITLE ? 36 : 0), t, {
       mode: 'word_pop',
       size: Math.round(Math.min(W, H) * 0.11),
       color: '#FFFFFF',
@@ -778,9 +783,9 @@ window.__setTime = (t, frame, total, audio) => {
       stagger: 0.11,
       animDur: 0.28,
     });
-    if (SUBTITLE && t > 0.35) {
+    if (RAW_SUBTITLE && t > 0.35) {
       ctx.globalAlpha = clamp((t - 0.35) / 0.25, 0, 1);
-      window.YTVFX.glowText(ctx, SUBTITLE, W / 2, H / 2 + 86, { size: Math.round(Math.min(W, H) * 0.042), color: col, glowColor: col, blur: 18, strokeWidth: 4 });
+      window.YTVFX.glowText(ctx, RAW_SUBTITLE, W / 2, H / 2 + 86, { size: Math.round(Math.min(W, H) * 0.042), color: col, glowColor: col, blur: 18, strokeWidth: 4 });
     }
   } else if (PRESET === 'callout_arrow') {
     const col = ACCENT === '#FFFFFF' ? '#FFE500' : ACCENT;
@@ -811,8 +816,8 @@ window.__setTime = (t, frame, total, audio) => {
     ctx.moveTo(ex, ey);
     ctx.lineTo(ex - 36 * Math.cos(ang + 0.52), ey - 36 * Math.sin(ang + 0.52));
     ctx.stroke();
-    if (TITLE && TITLE !== 'YOUR TITLE') {
-      window.YTVFX.glowText(ctx, TITLE, sx, sy - 38, { size: 36, color: '#FFFFFF', glowColor: col, blur: 12, strokeWidth: 5 });
+    if (RAW_TITLE && RAW_TITLE !== 'YOUR TITLE') {
+      window.YTVFX.glowText(ctx, RAW_TITLE, sx, sy - 38, { size: 36, color: '#FFFFFF', glowColor: col, blur: 12, strokeWidth: 5 });
     }
     ctx.restore();
   } else if (PRESET === 'chapter_card') {
@@ -834,28 +839,35 @@ window.__setTime = (t, frame, total, audio) => {
     const startY = Math.round((H - rowH * CHART.length) / 2);
     const animP = window.YTVFX.ease.outExpo(clamp(t / (dur * 0.72), 0, 1));
     ctx.save();
-    if (TITLE && TITLE !== 'YOUR TITLE') {
-      window.YTVFX.glowText(ctx, TITLE, W / 2, startY - 64, { size: Math.round(Math.min(W, H) * 0.055), color: '#fff', blur: 10, strokeWidth: 5 });
+    if (RAW_TITLE && RAW_TITLE !== 'YOUR TITLE') {
+      window.YTVFX.glowText(ctx, RAW_TITLE, W / 2, startY - 64, { size: Math.round(Math.min(W, H) * 0.055), color: '#fff', blur: 10, strokeWidth: 5 });
     }
     CHART.forEach((item, idx) => {
       const y = startY + idx * rowH;
       const barMaxW = chartW * 0.72;
       const curW = Math.max(8, (item.value / maxVal) * barMaxW * animP);
       const col = item.color || ACCENT;
-      ctx.fillStyle = 'rgba(9,9,11,0.78)';
+      ctx.fillStyle = 'rgba(9,9,11,0.82)';
       ctx.fillRect(padX, y + 10, chartW, rowH - 22);
       ctx.fillStyle = col;
       ctx.shadowColor = col;
       ctx.shadowBlur = 16;
       ctx.fillRect(padX + 12, y + 18, curW, rowH - 38);
       ctx.shadowBlur = 0;
-      ctx.fillStyle = '#FFFFFF';
       ctx.font = '800 ' + Math.round(rowH * 0.32) + 'px "Segoe UI", sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
+      // Crisp dark stroke keeps labels legible even on white/bright yellow/cyan bars!
+      ctx.lineWidth = 6;
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = 'rgba(9,9,11,0.92)';
+      ctx.strokeText(item.label, padX + 24, y + rowH / 2 - 1);
+      ctx.fillStyle = '#FFFFFF';
       ctx.fillText(item.label, padX + 24, y + rowH / 2 - 1);
       ctx.textAlign = 'right';
-      ctx.fillText(String(Math.round(item.value * animP)), padX + chartW - 20, y + rowH / 2 - 1);
+      const valStr = String(Math.round(item.value * animP));
+      ctx.strokeText(valStr, padX + chartW - 20, y + rowH / 2 - 1);
+      ctx.fillText(valStr, padX + chartW - 20, y + rowH / 2 - 1);
     });
     ctx.restore();
   } else if (PRESET === 'confetti_cannon') {
