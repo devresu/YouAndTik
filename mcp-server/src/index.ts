@@ -31,6 +31,8 @@ import {
   renderCustomEffect,
 } from './core/fx-library.js';
 import { create3DModel } from './core/model3d.js';
+import { saveReactionAsset, searchMedia, searchSfx } from './core/media-search.js';
+import { scanLongFootage } from './core/scanner.js';
 import { getStudioSubdir, safeFileName } from './core/media-bin.js';
 import { testAccountConnection } from './core/oauth.js';
 import {
@@ -129,7 +131,7 @@ const captionOptionsSchema = z.object({
 
 const server = new McpServer({
   name: 'youandtik',
-  version: '2.4.0',
+  version: '2.5.0',
 });
 
 /* ---------------- 1. Accounts & System ---------------- */
@@ -308,6 +310,88 @@ server.tool(
 );
 
 server.tool(
+  'search_sfx',
+  'Search a massive library of real sound effects across your local sfx_library folder, Freesound (600,000+ SFX when FREESOUND_API_KEY is set), and Openverse Audio (free, zero API key required, CC-licensed). Pass download=true to download and normalize the selected SFX to 44.1kHz stereo WAV ready for edit_video sfxEvents!',
+  {
+    query: z.string().min(1).describe('e.g. "vine boom", "water splash", "crowd laugh", "door slam", "anime wow"'),
+    limit: z.number().int().min(1).max(20).default(8),
+    download: z.boolean().default(false),
+    downloadIndex: z.number().int().min(0).default(0),
+    maxDurationSec: z.number().positive().max(120).optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await searchSfx(params));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'search_media',
+  'Search funny reaction emojis, transparent PNG stickers, memes, and images across your local reactions folder, built-in 618x618 transparent OpenMoji pack (goofy, freaky, skull, shocked, mind_blown, clown, nerd, eyes, fire, crying, etc.), Giphy (when GIPHY_API_KEY is set), and Openverse Images (free, zero API key). Supports download=true AND removeBackground=true (Pillow edge flood-fill) so stickers float cleanly over clips in edit_video!',
+  {
+    query: z.string().min(1).describe('e.g. "goofy", "freaky", "skull", "shocked", "clown", "water bottle"'),
+    kind: z.enum(['any', 'emoji', 'image', 'sticker']).default('any'),
+    limit: z.number().int().min(1).max(20).default(8),
+    download: z.boolean().default(false),
+    downloadIndex: z.number().int().min(0).default(0),
+    removeBackground: z.boolean().default(false).describe('Automatically strip solid/light border backgrounds to transparent PNG'),
+    bgTolerance: z.number().min(10).max(120).default(42),
+  },
+  async (params) => {
+    try {
+      return okJson(await searchMedia(params));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'save_reaction_asset',
+  'Save any local image/emoji/meme (with optional automatic background removal into a transparent PNG sticker!) or custom sound effect into your permanent YouAndTik reactions or sfx_library folder so agents can reuse it across videos.',
+  {
+    filePath: z.string().describe('Absolute path to the image or audio file'),
+    kind: z.enum(['reaction', 'sfx']),
+    name: z.string().min(1).max(60).describe('Descriptive searchable name e.g. "goofy_feet_emoji" or "metal_pipe"'),
+    removeBackground: z.boolean().default(false),
+    bgTolerance: z.number().min(10).max(120).default(42),
+  },
+  async (params) => {
+    try {
+      return okJson(await saveReactionAsset(params));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'scan_long_footage',
+  'Ultra-fast scanner for HOURS of gameplay, stream VOD, podcast, or IRL footage! Streams downsampled 4kHz audio energy + keyframe-only (-skip_frame nokey) scene changes in parallel to locate the top loud reactions, laughs, hype peaks, and action bursts in seconds/minutes. Generates a single stamped tiled contact sheet PNG so the AI can visually review hours of video in one read, and optionally stream-copies (-c copy) the top highlight clips.',
+  {
+    filePath: z.string().describe('Absolute path to the long video or audio recording'),
+    maxHighlights: z.number().int().min(1).max(24).default(12),
+    clipDurationSec: z.number().min(4).max(90).default(16),
+    minGapSec: z.number().min(2).max(300).optional(),
+    scanVideoScenes: z.boolean().default(true),
+    sceneThreshold: z.number().min(0.1).max(0.9).default(0.30),
+    createContactSheet: z.boolean().default(true),
+    exportTopClipsDir: z.string().optional().describe('Optional folder to save lossless (-c copy) highlight sub-clips'),
+  },
+  async (params) => {
+    try {
+      return okJson(await scanLongFootage(params));
+    } catch (err) {
+      logEvent('error', 'video', 'scan_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
   'extract_frames',
   'Extract PNG keyframes and an optional tiled contact sheet from a video so you can visually inspect cuts, framing, captions, and VFX before publishing.',
   {
@@ -344,14 +428,17 @@ server.tool(
 
 server.tool(
   'generate_voiceover',
-  'Create a natural neural AI voiceover MP3 from a script AND save exact millisecond word-by-word timestamps (.words.json) for perfectly synced animated TikTok/Shorts captions.',
+  'Create a studio-mastered natural AI voiceover MP3 + exact millisecond word timestamps (.words.json). Auto-selects the best available engine: ElevenLabs (if ELEVENLABS_API_KEY is in .env), OpenAI gpt-4o-mini-tts (if OPENAI_API_KEY is in .env), upgraded edge-tts (native en-US-BrianNeural default + natural sentence breath pauses!), or offline Windows SAPI. Applies real FFmpeg broadcast vocal mastering (warmth EQ, boxy-mid cut, presence, de-ess, compression, limiter, loudness norm).',
   {
     text: z.string().min(1).describe('Narration script to speak'),
-    voice: z.string().optional().describe('e.g. "en-US-AndrewMultilingualNeural", "en-US-AvaMultilingualNeural", "en-US-BrianMultilingualNeural"'),
-    rate: z.string().optional().describe('Speed adjustment e.g. "+10%", "-5%"'),
-    pitch: z.string().optional().describe('Pitch adjustment e.g. "+2Hz", "-4Hz"'),
+    voice: z.string().optional().describe('e.g. "en-US-BrianNeural", "en-US-AvaNeural", "en-US-EmmaNeural", "en-US-ChristopherNeural", OpenAI voice, or ElevenLabs voice_id'),
+    rate: z.string().optional().describe('Speed adjustment e.g. "+4%", "-5%"'),
+    pitch: z.string().optional().describe('Pitch adjustment e.g. "+1Hz", "-2Hz"'),
     volume: z.string().optional(),
-    engine: z.enum(['auto', 'edge-tts', 'windows-sapi']).default('auto'),
+    mastering: z.enum(['studio_broadcast', 'warm_podcast', 'crisp_creator', 'cinematic_trailer', 'raw']).default('studio_broadcast'),
+    naturalPauses: z.boolean().default(true).describe('Insert natural human breath pauses between sentences while keeping word timestamps synced'),
+    styleInstruction: z.string().optional().describe('Optional delivery direction for OpenAI gpt-4o-mini-tts'),
+    engine: z.enum(['auto', 'elevenlabs', 'openai', 'edge-tts', 'windows-sapi']).default('auto'),
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
@@ -367,7 +454,7 @@ server.tool(
 
 server.tool(
   'generate_audio',
-  'Generate copyright-free procedural stereo audio (44.1kHz WAV) with zero downloads: sound effects (whoosh, riser, impact_boom, bass_drop, glitch, pop, click, sparkle_chime, tape_stop, heartbeat, typing, camera_shutter, notification, sweep_up, sweep_down) OR background music (lofi_chill, synth_pulse, dark_ambient, trap_beat, upbeat_electronic, cinematic_drone, tension_build).',
+  'Generate copyright-free procedural stereo audio (44.1kHz WAV) offline: 45 SFX presets (whoosh, riser, impact_boom, bass_drop, glitch, pop, click, sparkle_chime, tape_stop, heartbeat, typing, camera_shutter, notification, sweep_up, sweep_down, vine_boom, airhorn, record_scratch, dramatic_dun, sad_trombone, boing, bonk, cash_register, level_up, error_buzz, success_ding, laser_zap, sword_slash, glass_shatter, metal_clank, door_slam, clock_tick, power_up, power_down, explosion, thunder, camera_flash, paper_flip, swipe_fast, bubble_pop, water_drop, splash, suspense_sting, victory_fanfare, beep_censor) OR 7 music beds (lofi_chill, synth_pulse, dark_ambient, trap_beat, upbeat_electronic, cinematic_drone, tension_build). For even more real sound effects, use search_sfx!',
   {
     kind: z.enum(['sfx', 'music']),
     preset: z.enum([
@@ -386,6 +473,36 @@ server.tool(
       'notification',
       'sweep_up',
       'sweep_down',
+      'vine_boom',
+      'airhorn',
+      'record_scratch',
+      'dramatic_dun',
+      'sad_trombone',
+      'boing',
+      'bonk',
+      'cash_register',
+      'level_up',
+      'error_buzz',
+      'success_ding',
+      'laser_zap',
+      'sword_slash',
+      'glass_shatter',
+      'metal_clank',
+      'door_slam',
+      'clock_tick',
+      'power_up',
+      'power_down',
+      'explosion',
+      'thunder',
+      'camera_flash',
+      'paper_flip',
+      'swipe_fast',
+      'bubble_pop',
+      'water_drop',
+      'splash',
+      'suspense_sting',
+      'victory_fanfare',
+      'beep_censor',
       'lofi_chill',
       'synth_pulse',
       'dark_ambient',
@@ -1167,7 +1284,7 @@ server.tool(
           width: z.number().int().optional(),
           height: z.number().int().optional(),
           opacity: z.number().min(0).max(1).optional(),
-          motion: z.enum(['none', 'slide_in_left', 'slide_in_right', 'slide_in_bottom', 'float_bob']).optional(),
+          motion: z.enum(['none', 'slide_in_left', 'slide_in_right', 'slide_in_bottom', 'float_bob', 'pop_in', 'bounce', 'shake_funny']).optional(),
           chromaKey: z
             .object({
               color: z.string().optional(),
@@ -1374,7 +1491,7 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.4 (33 tools).');
+  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.5 (37 tools).');
 }
 
 main().catch((err) => {

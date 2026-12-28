@@ -19,13 +19,13 @@ export interface VoiceInfo {
 }
 
 export const RECOMMENDED_VOICES: Array<{ shortName: string; style: string; gender: string }> = [
-  { shortName: 'en-US-AndrewMultilingualNeural', style: 'Warm, confident storyteller (great for YouTube)', gender: 'Male' },
-  { shortName: 'en-US-AvaMultilingualNeural', style: 'Expressive, crisp narrator (great for Shorts/TikTok)', gender: 'Female' },
-  { shortName: 'en-US-BrianMultilingualNeural', style: 'Deep, punchy explainer & tech reviews', gender: 'Male' },
-  { shortName: 'en-US-EmmaMultilingualNeural', style: 'Friendly, modern conversational host', gender: 'Female' },
-  { shortName: 'en-US-GuyNeural', style: 'Energetic documentary / news tone', gender: 'Male' },
-  { shortName: 'en-US-AriaNeural', style: 'Polished tutorial / brand narration', gender: 'Female' },
-  { shortName: 'en-US-ChristopherNeural', style: 'Calm cinematic movie-trailer narrator', gender: 'Male' },
+  { shortName: 'en-US-BrianNeural', style: 'Warm, punchy, most natural creator host (default)', gender: 'Male' },
+  { shortName: 'en-US-AvaNeural', style: 'Expressive, crisp narrator (great for Shorts/TikTok)', gender: 'Female' },
+  { shortName: 'en-US-EmmaNeural', style: 'Friendly, modern conversational storyteller', gender: 'Female' },
+  { shortName: 'en-US-ChristopherNeural', style: 'Rich, calm cinematic narrator', gender: 'Male' },
+  { shortName: 'en-US-GuyNeural', style: 'Energetic documentary / commentary voice', gender: 'Male' },
+  { shortName: 'en-US-AriaNeural', style: 'Polished brand / product launch voice', gender: 'Female' },
+  { shortName: 'en-US-SteffanNeural', style: 'Smooth upbeat commercial announcer', gender: 'Male' },
   { shortName: 'en-GB-RyanNeural', style: 'British crisp commentary', gender: 'Male' },
   { shortName: 'en-GB-SoniaNeural', style: 'British warm narrator', gender: 'Female' },
 ];
@@ -76,24 +76,108 @@ export async function listVoices(localeFilter?: string): Promise<{
   return { edgeTtsAvailable: false, recommended: RECOMMENDED_VOICES, voices: sapiVoices };
 }
 
+export type VoiceMasteringPreset = 'studio_broadcast' | 'warm_podcast' | 'crisp_creator' | 'cinematic_trailer' | 'raw';
+
 export interface GenerateVoiceoverInput {
   text: string;
   voice?: string;
-  rate?: string; // e.g. "+10%", "-5%"
-  pitch?: string; // e.g. "+2Hz", "-4Hz"
+  rate?: string; // e.g. "+6%", "-5%"
+  pitch?: string; // e.g. "+1Hz", "-2Hz"
   volume?: string; // e.g. "+0%"
+  mastering?: VoiceMasteringPreset; // Studio EQ/warmth/de-ess/compressor mastering chain!
+  naturalPauses?: boolean; // Splits sentences and adds natural human breath pauses while adjusting word timestamps
+  styleInstruction?: string; // Used when OPENAI_API_KEY (gpt-4o-mini-tts) is active
   outputFileName?: string;
   outputPath?: string;
-  engine?: 'auto' | 'edge-tts' | 'windows-sapi';
+  engine?: 'auto' | 'elevenlabs' | 'openai' | 'edge-tts' | 'windows-sapi';
 }
 
 export interface GenerateVoiceoverResult {
   audioPath: string;
   transcriptPath: string;
-  engineUsed: 'edge-tts' | 'windows-sapi';
+  engineUsed: 'elevenlabs' | 'openai' | 'edge-tts' | 'windows-sapi';
   voice: string;
+  mastering: VoiceMasteringPreset;
   durationSec: number;
   words: WordTimestamp[];
+}
+
+function vocalMasteringChain(preset: VoiceMasteringPreset): string | null {
+  switch (preset) {
+    case 'raw':
+      return null;
+    case 'warm_podcast':
+      return 'aresample=44100,highpass=f=75,equalizer=f=165:t=q:w=1.1:g=3.6,equalizer=f=430:t=q:w=1.6:g=-2.6,equalizer=f=3000:t=q:w=1.3:g=2.0,equalizer=f=7000:t=q:w=2.0:g=-2.4,acompressor=threshold=0.14:ratio=2.8:attack=14:release=160:makeup=1.7,aecho=0.8:0.88:14:0.045,alimiter=limit=0.92,loudnorm=I=-15:TP=-1.5:LRA=8';
+    case 'crisp_creator':
+      return 'aresample=44100,highpass=f=90,equalizer=f=190:t=q:w=1.2:g=2.4,equalizer=f=450:t=q:w=1.7:g=-2.2,equalizer=f=3800:t=q:w=1.1:g=3.2,equalizer=f=6800:t=q:w=2.2:g=-1.8,highshelf=f=10000:g=2.4,acompressor=threshold=0.11:ratio=3.8:attack=8:release=105:makeup=2.0,alimiter=limit=0.92,loudnorm=I=-14:TP=-1.5:LRA=8';
+    case 'cinematic_trailer':
+      return 'aresample=44100,highpass=f=60,equalizer=f=115:t=q:w=1.0:g=4.6,equalizer=f=400:t=q:w=1.5:g=-2.4,equalizer=f=2900:t=q:w=1.2:g=2.8,equalizer=f=7200:t=q:w=2.0:g=-2.0,acompressor=threshold=0.10:ratio=4.0:attack=12:release=180:makeup=2.2,aecho=0.8:0.85:32|58:0.12|0.07,alimiter=limit=0.92,loudnorm=I=-14:TP=-1.5:LRA=9';
+    case 'studio_broadcast':
+    default:
+      return 'aresample=44100,highpass=f=80,equalizer=f=185:t=q:w=1.2:g=3.2,equalizer=f=420:t=q:w=1.6:g=-2.2,equalizer=f=3200:t=q:w=1.2:g=2.6,equalizer=f=6800:t=q:w=2.0:g=-2.0,highshelf=f=10500:g=2.0,acompressor=threshold=0.12:ratio=3.2:attack=10:release=120:makeup=1.8,alimiter=limit=0.92,loudnorm=I=-15:TP=-1.5:LRA=9';
+  }
+}
+
+async function applyVocalMastering(rawPath: string, targetPath: string, preset: VoiceMasteringPreset): Promise<void> {
+  const chain = vocalMasteringChain(preset);
+  if (!chain) {
+    if (path.resolve(rawPath) !== path.resolve(targetPath)) {
+      fs.copyFileSync(rawPath, targetPath);
+    }
+    return;
+  }
+  const ffmpeg = await requireFfmpeg();
+  const isWav = targetPath.toLowerCase().endsWith('.wav');
+  const args = ['-y', '-i', rawPath, '-af', chain, ...(isWav ? ['-c:a', 'pcm_s16le'] : ['-c:a', 'libmp3lame', '-b:a', '192k']), targetPath];
+  const r = await runCommand(ffmpeg, args, 90_000);
+  if (r.code !== 0) {
+    // Graceful copy fallback if filter fails
+    fs.copyFileSync(rawPath, targetPath);
+  }
+}
+
+function splitIntoNaturalSentences(text: string): string[] {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+  const parts = cleaned.match(/[^.!?]+(?:[.!?]+|\.{3}|$)/g)?.map((s) => s.trim()).filter(Boolean) || [cleaned];
+  // Merge ultra-short fragments (e.g. "No.") with neighbor so prosody stays smooth
+  const merged: string[] = [];
+  for (const p of parts) {
+    if (merged.length > 0 && p.split(/\s+/).length <= 1 && merged[merged.length - 1].length < 40) {
+      merged[merged.length - 1] += ` ${p}`;
+    } else {
+      merged.push(p);
+    }
+  }
+  return merged;
+}
+
+function elevenLabsCharsToWords(
+  chars: string[],
+  starts: number[],
+  ends: number[]
+): WordTimestamp[] {
+  const words: WordTimestamp[] = [];
+  let cur = '';
+  let wStart = 0;
+  let wEnd = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (/\s/.test(ch)) {
+      if (cur) {
+        words.push({ text: cur, startMs: Math.round(wStart * 1000), endMs: Math.round(Math.max(wEnd, wStart + 0.06) * 1000) });
+        cur = '';
+      }
+    } else {
+      if (!cur) wStart = starts[i] ?? wEnd;
+      cur += ch;
+      wEnd = ends[i] ?? wStart + 0.08;
+    }
+  }
+  if (cur) {
+    words.push({ text: cur, startMs: Math.round(wStart * 1000), endMs: Math.round(Math.max(wEnd, wStart + 0.06) * 1000) });
+  }
+  return words;
 }
 
 async function getAudioDurationSec(filePath: string): Promise<number> {
@@ -127,81 +211,202 @@ export async function generateVoiceover(input: GenerateVoiceoverInput): Promise<
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const transcriptPath = targetPath.replace(/\.[^.]+$/, '.words.json');
 
-  const voice = input.voice || 'en-US-AndrewMultilingualNeural';
-  const rate = input.rate || '+0%';
+  const voice = input.voice || 'en-US-BrianNeural';
+  const rate = input.rate || '+4%';
   const pitch = input.pitch || '+0Hz';
   const volume = input.volume || '+0%';
+  const mastering: VoiceMasteringPreset = input.mastering ?? 'studio_broadcast';
+  const naturalPauses = input.naturalPauses !== false;
   const enginePref = input.engine ?? 'auto';
+  const rawTmp = path.join(os.tmpdir(), `yt-vo-raw-${crypto.randomUUID().slice(0, 8)}.mp3`);
 
-  logEvent('info', 'audio', 'tts_start', `Generating voiceover (${voice}, ${text.length} chars)...`, {
+  logEvent('info', 'audio', 'tts_start', `Generating voiceover (${enginePref}, ${voice}, mastering=${mastering}, ${text.length} chars)...`, {
     voice,
     rate,
     pitch,
+    mastering,
   });
 
+  // 1. ElevenLabs (ultra-human studio voiceover + exact character/word timestamps when ELEVENLABS_API_KEY is set!)
+  const elevenKey = (process.env.ELEVENLABS_API_KEY || '').trim();
+  if (elevenKey && (enginePref === 'auto' || enginePref === 'elevenlabs')) {
+    const voiceId = (input.voice && /^[A-Za-z0-9]{15,30}$/.test(input.voice) ? input.voice : '') || process.env.ELEVENLABS_VOICE_ID || 'JBFqnCBsd6RMkjVDRZzb';
+    try {
+      const resp = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/with-timestamps`, {
+        method: 'POST',
+        headers: {
+          'xi-api-key': elevenKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          text,
+          model_id: 'eleven_multilingual_v2',
+          voice_settings: { stability: 0.48, similarity_boost: 0.78, style: 0.35, use_speaker_boost: true },
+        }),
+      });
+      if (!resp.ok) throw new Error(`ElevenLabs HTTP ${resp.status}: ${await resp.text()}`);
+      const json = (await resp.json()) as {
+        audio_base64: string;
+        alignment?: { characters: string[]; character_start_times_seconds: number[]; character_end_times_seconds: number[] };
+      };
+      fs.writeFileSync(rawTmp, Buffer.from(json.audio_base64, 'base64'));
+      await applyVocalMastering(rawTmp, targetPath, mastering);
+      const durationSec = Math.round((await getAudioDurationSec(targetPath)) * 100) / 100;
+      const words = json.alignment
+        ? elevenLabsCharsToWords(json.alignment.characters, json.alignment.character_start_times_seconds, json.alignment.character_end_times_seconds)
+        : estimateWordsAcrossDuration(text, durationSec);
+      fs.writeFileSync(transcriptPath, JSON.stringify(words, null, 2), 'utf8');
+      try { fs.unlinkSync(rawTmp); } catch { /* ignore */ }
+      logEvent('success', 'audio', 'tts_complete', `Generated ElevenLabs voiceover ${path.basename(targetPath)} (${durationSec}s, ${mastering}).`);
+      return { audioPath: targetPath, transcriptPath, engineUsed: 'elevenlabs', voice: voiceId, mastering, durationSec, words };
+    } catch (err) {
+      if (enginePref === 'elevenlabs') throw err;
+      logEvent('warn', 'audio', 'tts_fallback', `ElevenLabs failed, falling back: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else if (enginePref === 'elevenlabs') {
+    throw new Error('ELEVENLABS_API_KEY is not configured in .env.');
+  }
+
+  // 2. OpenAI TTS (gpt-4o-mini-tts with natural style instructions when OPENAI_API_KEY is set!)
+  const openaiKey = (process.env.OPENAI_API_KEY || '').trim();
+  if (openaiKey && (enginePref === 'auto' || enginePref === 'openai')) {
+    const oaiVoices = new Set(['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse']);
+    const oaiVoice = input.voice && oaiVoices.has(input.voice.toLowerCase()) ? input.voice.toLowerCase() : 'ash';
+    try {
+      const resp = await fetch('https://api.openai.com/v1/audio/speech', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${openaiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini-tts',
+          voice: oaiVoice,
+          input: text,
+          instructions: input.styleInstruction || 'Speak like a charismatic, natural, energetic human YouTube creator — expressive phrasing, varied cadence, crisp diction, zero robotic flatness.',
+          response_format: 'mp3',
+        }),
+      });
+      if (!resp.ok) throw new Error(`OpenAI TTS HTTP ${resp.status}: ${await resp.text()}`);
+      const ab = await resp.arrayBuffer();
+      fs.writeFileSync(rawTmp, Buffer.from(ab));
+      await applyVocalMastering(rawTmp, targetPath, mastering);
+      const durationSec = Math.round((await getAudioDurationSec(targetPath)) * 100) / 100;
+      const words = estimateWordsAcrossDuration(text, durationSec);
+      fs.writeFileSync(transcriptPath, JSON.stringify(words, null, 2), 'utf8');
+      try { fs.unlinkSync(rawTmp); } catch { /* ignore */ }
+      logEvent('success', 'audio', 'tts_complete', `Generated OpenAI TTS voiceover ${path.basename(targetPath)} (${durationSec}s, ${oaiVoice}, ${mastering}).`);
+      return { audioPath: targetPath, transcriptPath, engineUsed: 'openai', voice: oaiVoice, mastering, durationSec, words };
+    } catch (err) {
+      if (enginePref === 'openai') throw err;
+      logEvent('warn', 'audio', 'tts_fallback', `OpenAI TTS failed, falling back: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else if (enginePref === 'openai') {
+    throw new Error('OPENAI_API_KEY is not configured in .env.');
+  }
+
+  // 3. Upgraded edge-tts (expressive single-locale native voice + natural sentence breath pauses + studio broadcast mastering!)
   if (enginePref !== 'windows-sapi') {
     const python = await resolvePython();
     if (python) {
       const uid = crypto.randomUUID().slice(0, 8);
-      const tmpScript = path.join(os.tmpdir(), `yt-tts-${uid}.py`);
-      const tmpText = path.join(os.tmpdir(), `yt-tts-${uid}.txt`);
-      const tmpWords = path.join(os.tmpdir(), `yt-tts-${uid}.json`);
-      fs.writeFileSync(tmpText, text, 'utf8');
-      const py = [
-        'import asyncio, json, sys, edge_tts',
-        'async def main():',
-        `  with open(${JSON.stringify(tmpText)}, "r", encoding="utf-8") as f: txt = f.read()`,
-        `  comm = edge_tts.Communicate(txt, ${JSON.stringify(voice)}, rate=${JSON.stringify(rate)}, volume=${JSON.stringify(volume)}, pitch=${JSON.stringify(pitch)}, boundary="WordBoundary")`,
-        '  words = []',
-        `  with open(${JSON.stringify(targetPath)}, "wb") as out:`,
-        '    async for chunk in comm.stream():',
-        '      if chunk["type"] == "audio":',
-        '        out.write(chunk["data"])',
-        '      elif chunk["type"] == "WordBoundary":',
-        '        start_ms = int(chunk["offset"] / 10000)',
-        '        dur_ms = int(chunk["duration"] / 10000)',
-        '        words.append({"text": chunk["text"], "startMs": start_ms, "endMs": start_ms + max(dur_ms, 80)})',
-        `  with open(${JSON.stringify(tmpWords)}, "w", encoding="utf-8") as wf: json.dump(words, wf)`,
-        'asyncio.run(main())',
-      ].join('\n');
-      fs.writeFileSync(tmpScript, py, 'utf8');
-
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `yt-tts-${uid}-`));
+      const sentences = naturalPauses ? splitIntoNaturalSentences(text) : [text];
       try {
-        const res = await runCommand(python, [tmpScript], 120_000);
-        if (res.code === 0 && fs.existsSync(targetPath) && fs.statSync(targetPath).size > 256) {
-          const rawWords = fs.existsSync(tmpWords)
-            ? (JSON.parse(fs.readFileSync(tmpWords, 'utf8')) as WordTimestamp[])
-            : [];
+        const ffmpeg = await requireFfmpeg();
+        const segFiles: string[] = [];
+        const allWords: WordTimestamp[] = [];
+        let cursorSec = 0;
+
+        for (let si = 0; si < sentences.length; si++) {
+          const sent = sentences[si];
+          const segMp3 = path.join(tmpDir, `seg-${si}.mp3`);
+          const segTxt = path.join(tmpDir, `seg-${si}.txt`);
+          const segWords = path.join(tmpDir, `seg-${si}.json`);
+          const segPy = path.join(tmpDir, `seg-${si}.py`);
+          fs.writeFileSync(segTxt, sent, 'utf8');
+          const py = [
+            'import asyncio, json, edge_tts',
+            'async def main():',
+            `  with open(${JSON.stringify(segTxt)}, "r", encoding="utf-8") as f: txt = f.read()`,
+            `  comm = edge_tts.Communicate(txt, ${JSON.stringify(voice)}, rate=${JSON.stringify(rate)}, volume=${JSON.stringify(volume)}, pitch=${JSON.stringify(pitch)}, boundary="WordBoundary")`,
+            '  words = []',
+            `  with open(${JSON.stringify(segMp3)}, "wb") as out:`,
+            '    async for chunk in comm.stream():',
+            '      if chunk["type"] == "audio": out.write(chunk["data"])',
+            '      elif chunk["type"] == "WordBoundary":',
+            '        start_ms = int(chunk["offset"] / 10000)',
+            '        dur_ms = int(chunk["duration"] / 10000)',
+            '        words.append({"text": chunk["text"], "startMs": start_ms, "endMs": start_ms + max(dur_ms, 80)})',
+            `  with open(${JSON.stringify(segWords)}, "w", encoding="utf-8") as wf: json.dump(words, wf)`,
+            'asyncio.run(main())',
+          ].join('\n');
+          fs.writeFileSync(segPy, py, 'utf8');
+          const r = await runCommand(python, [segPy], 90_000);
+          if (r.code !== 0 || !fs.existsSync(segMp3) || fs.statSync(segMp3).size < 256) {
+            if (enginePref === 'edge-tts') throw new Error(`edge-tts failed: ${r.stderr.slice(-600)}`);
+            segFiles.length = 0;
+            break;
+          }
+          const segDur = await getAudioDurationSec(segMp3);
+          const rawW = fs.existsSync(segWords) ? (JSON.parse(fs.readFileSync(segWords, 'utf8')) as WordTimestamp[]) : [];
+          const wList = rawW.length > 0 ? rawW : estimateWordsAcrossDuration(sent, segDur);
+          const offMs = Math.round(cursorSec * 1000);
+          for (const w of wList) {
+            allWords.push({ text: w.text, startMs: w.startMs + offMs, endMs: w.endMs + offMs });
+          }
+          segFiles.push(segMp3);
+          cursorSec += segDur;
+
+          // Natural human micro-breath pause between sentences
+          if (naturalPauses && si < sentences.length - 1) {
+            const pauseSec = sent.endsWith('?') || sent.endsWith('!') ? 0.24 : 0.19;
+            const silPath = path.join(tmpDir, `sil-${si}.mp3`);
+            await runCommand(
+              ffmpeg,
+              ['-y', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono', '-t', String(pauseSec), '-c:a', 'libmp3lame', '-b:a', '64k', silPath],
+              15_000
+            );
+            if (fs.existsSync(silPath)) {
+              segFiles.push(silPath);
+              cursorSec += pauseSec;
+            }
+          }
+        }
+
+        if (segFiles.length > 0) {
+          if (segFiles.length === 1) {
+            fs.copyFileSync(segFiles[0], rawTmp);
+          } else {
+            const listTxt = path.join(tmpDir, 'concat.txt');
+            fs.writeFileSync(listTxt, segFiles.map((f) => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'), 'utf8');
+            const cr = await runCommand(ffmpeg, ['-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-c:a', 'libmp3lame', '-b:a', '192k', rawTmp], 60_000);
+            if (cr.code !== 0) throw new Error(`Voiceover concat failed: ${cr.stderr.slice(-400)}`);
+          }
+
+          await applyVocalMastering(rawTmp, targetPath, mastering);
           const durationSec = Math.round((await getAudioDurationSec(targetPath)) * 100) / 100;
-          const words = rawWords.length > 0 ? rawWords : estimateWordsAcrossDuration(text, durationSec);
+          const words = allWords.length > 0 ? allWords : estimateWordsAcrossDuration(text, durationSec);
           fs.writeFileSync(transcriptPath, JSON.stringify(words, null, 2), 'utf8');
-          logEvent(
-            'success',
-            'audio',
-            'tts_complete',
-            `Generated neural voiceover ${path.basename(targetPath)} (${durationSec}s, ${words.length} timed words).`,
-            { audioPath: targetPath, voice, durationSec }
-          );
+          logEvent('success', 'audio', 'tts_complete', `Generated mastered voiceover ${path.basename(targetPath)} (${durationSec}s, ${voice}, ${mastering}).`, {
+            audioPath: targetPath,
+            voice,
+            mastering,
+            durationSec,
+          });
           return {
             audioPath: targetPath,
             transcriptPath,
             engineUsed: 'edge-tts',
             voice,
+            mastering,
             durationSec,
             words,
           };
         }
-        if (enginePref === 'edge-tts') {
-          throw new Error(`edge-tts failed: ${res.stderr.slice(-600)}`);
-        }
       } finally {
-        for (const f of [tmpScript, tmpText, tmpWords]) {
-          try {
-            if (fs.existsSync(f)) fs.unlinkSync(f);
-          } catch {
-            // ignore
-          }
-        }
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        try { if (fs.existsSync(rawTmp)) fs.unlinkSync(rawTmp); } catch { /* ignore */ }
       }
     } else if (enginePref === 'edge-tts') {
       throw new Error('Python + edge-tts not available.');
@@ -236,22 +441,11 @@ export async function generateVoiceover(input: GenerateVoiceoverInput): Promise<
       throw new Error(`Windows SAPI TTS failed: ${r.stderr}`);
     }
     const ffmpeg = await requireFfmpeg();
-    if (targetPath.toLowerCase().endsWith('.wav')) {
-      fs.copyFileSync(tmpWav, targetPath);
-    } else {
-      const conv = await runCommand(
-        ffmpeg,
-        ['-y', '-i', tmpWav, '-c:a', 'libmp3lame', '-b:a', '192k', targetPath],
-        60_000
-      );
-      if (conv.code !== 0) {
-        throw new Error(`Failed to encode voiceover MP3: ${conv.stderr.slice(-400)}`);
-      }
-    }
+    await applyVocalMastering(tmpWav, targetPath, mastering);
     const durationSec = Math.round((await getAudioDurationSec(targetPath)) * 100) / 100;
     const words = estimateWordsAcrossDuration(text, durationSec);
     fs.writeFileSync(transcriptPath, JSON.stringify(words, null, 2), 'utf8');
-    logEvent('success', 'audio', 'tts_complete', `Generated Windows SAPI voiceover (${durationSec}s).`, {
+    logEvent('success', 'audio', 'tts_complete', `Generated Windows SAPI voiceover (${durationSec}s, ${mastering}).`, {
       audioPath: targetPath,
     });
     return {
@@ -259,6 +453,7 @@ export async function generateVoiceover(input: GenerateVoiceoverInput): Promise<
       transcriptPath,
       engineUsed: 'windows-sapi',
       voice: 'Windows SAPI Default',
+      mastering,
       durationSec,
       words,
     };
@@ -341,7 +536,37 @@ export type SfxPreset =
   | 'camera_shutter'
   | 'notification'
   | 'sweep_up'
-  | 'sweep_down';
+  | 'sweep_down'
+  | 'vine_boom'
+  | 'airhorn'
+  | 'record_scratch'
+  | 'dramatic_dun'
+  | 'sad_trombone'
+  | 'boing'
+  | 'cash_register'
+  | 'level_up'
+  | 'error_buzz'
+  | 'success_ding'
+  | 'laser_zap'
+  | 'sword_slash'
+  | 'glass_shatter'
+  | 'metal_clank'
+  | 'door_slam'
+  | 'clock_tick'
+  | 'power_up'
+  | 'power_down'
+  | 'explosion'
+  | 'thunder'
+  | 'camera_flash'
+  | 'paper_flip'
+  | 'swipe_fast'
+  | 'bubble_pop'
+  | 'water_drop'
+  | 'splash'
+  | 'suspense_sting'
+  | 'victory_fanfare'
+  | 'beep_censor'
+  | 'bonk';
 
 export type MusicPreset =
   | 'lofi_chill'
@@ -569,6 +794,318 @@ export async function generateProceduralAudio(input: GenerateAudioInput): Promis
           const env = Math.sin(Math.PI * p);
           left[i] = Math.sin(phase) * env * 0.55 * intensity;
           right[i] = Math.sin(phase + 0.3) * env * 0.55 * intensity;
+        }
+        break;
+      }
+      case 'vine_boom': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const f = 42 + 128 * Math.exp(-t * 9.5);
+          phase += (2 * Math.PI * f) / SAMPLE_RATE;
+          const env = Math.exp(-t * 1.9);
+          const s = Math.tanh((Math.sin(phase) * 2.8 + Math.sin(phase * 2) * 0.5) * env * intensity) * 0.96;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'airhorn': {
+        const chord = [440, 443.5, 554.37, 659.25];
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const env = Math.min(1, t / 0.015) * (t > durationSec - 0.12 ? Math.max(0, (durationSec - t) / 0.12) : 1);
+          let sum = 0;
+          for (const hz of chord) {
+            const p = (hz * t) % 1;
+            sum += (2 * p - 1) * 0.22;
+          }
+          const s = Math.tanh(sum * 2.2 * intensity) * env * 0.78;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'record_scratch': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const p = i / n;
+          const f = 900 * Math.sin(p * Math.PI * 3.5) + 520;
+          phase += (2 * Math.PI * Math.abs(f)) / SAMPLE_RATE;
+          const s = (Math.sin(phase) * 0.35 + (rand() * 2 - 1) * 0.55) * Math.sin(Math.PI * p) * intensity;
+          left[i] = Math.tanh(s);
+          right[i] = Math.tanh(s * 0.95);
+        }
+        break;
+      }
+      case 'dramatic_dun': {
+        const hits = [0, 0.24, 0.48];
+        const freqs = [110, 103.8, 73.4];
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          let sum = 0;
+          hits.forEach((ht, idx) => {
+            const dt = t - ht;
+            if (dt > 0) {
+              const e = Math.exp(-dt * (idx === 2 ? 1.8 : 6.0));
+              sum += (Math.sin(2 * Math.PI * freqs[idx] * dt) + 0.5 * Math.sin(4 * Math.PI * freqs[idx] * dt)) * e;
+            }
+          });
+          const s = Math.tanh(sum * 1.4 * intensity) * 0.88;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'sad_trombone': {
+        const segs = [
+          { st: 0, dur: 0.32, f0: 293.66, f1: 288 },
+          { st: 0.34, dur: 0.32, f0: 277.18, f1: 270 },
+          { st: 0.68, dur: 0.32, f0: 261.63, f1: 254 },
+          { st: 1.02, dur: 0.95, f0: 246.94, f1: 195 },
+        ];
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          let s = 0;
+          for (const sg of segs) {
+            if (t >= sg.st && t < sg.st + sg.dur) {
+              const u = (t - sg.st) / sg.dur;
+              const f = sg.f0 + (sg.f1 - sg.f0) * u + Math.sin(t * 24) * (sg.dur > 0.5 ? 5 : 1);
+              phase += (2 * Math.PI * f) / SAMPLE_RATE;
+              const env = Math.min(1, u * 12) * (1 - Math.pow(u, 2.5));
+              s = (Math.sin(phase) * 0.6 + Math.sin(phase * 2) * 0.25 + Math.sin(phase * 3) * 0.12) * env;
+            }
+          }
+          left[i] = s * intensity * 0.8;
+          right[i] = s * intensity * 0.8;
+        }
+        break;
+      }
+      case 'boing': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const f = 220 + 260 * Math.exp(-t * 2.5) * Math.sin(t * 28);
+          phase += (2 * Math.PI * f) / SAMPLE_RATE;
+          const s = Math.sin(phase) * Math.exp(-t * 3.0) * intensity * 0.85;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'bonk': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const f = 140 + 420 * Math.exp(-t * 24);
+          phase += (2 * Math.PI * f) / SAMPLE_RATE;
+          const s = Math.tanh((Math.sin(phase) * 1.4 + (rand() * 2 - 1) * Math.exp(-t * 60) * 0.5) * Math.exp(-t * 14) * intensity);
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'cash_register': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const slide = t < 0.14 ? (rand() * 2 - 1) * Math.exp(-t * 18) * 0.45 : 0;
+          const dt = t - 0.12;
+          const bell = dt > 0 ? (Math.sin(2 * Math.PI * 1975 * dt) * 0.5 + Math.sin(2 * Math.PI * 3951 * dt) * 0.28) * Math.exp(-dt * 4.2) : 0;
+          const s = Math.tanh((slide + bell) * intensity * 0.9);
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'level_up':
+      case 'victory_fanfare': {
+        const notes = input.preset === 'victory_fanfare' ? [523.25, 659.25, 783.99, 1046.5] : [440, 554.37, 659.25, 880, 1108.73];
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          let sum = 0;
+          notes.forEach((hz, idx) => {
+            const dt = t - idx * 0.085;
+            if (dt > 0) sum += (Math.sin(2 * Math.PI * hz * dt) + 0.3 * Math.sin(4 * Math.PI * hz * dt)) * Math.exp(-dt * 5.0);
+          });
+          left[i] = Math.tanh(sum * 0.42 * intensity);
+          right[i] = Math.tanh(sum * 0.42 * intensity);
+        }
+        break;
+      }
+      case 'error_buzz': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const p = i / n;
+          const saw = ((t * 135) % 1) * 2 - 1;
+          const saw2 = ((t * 142) % 1) * 2 - 1;
+          const env = p < 0.9 ? 1 : (1 - p) / 0.1;
+          const s = Math.tanh((saw + saw2) * 0.5 * intensity) * env * 0.58;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'success_ding': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const s = (Math.sin(2 * Math.PI * 1046.5 * t) * 0.65 + Math.sin(2 * Math.PI * 2093 * t) * 0.25) * Math.exp(-t * 4.5) * intensity;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'laser_zap': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const f = 140 + 2600 * Math.exp(-t * 12);
+          phase += (2 * Math.PI * f) / SAMPLE_RATE;
+          const s = (Math.sin(phase) * 0.6 + ((((phase / (2 * Math.PI)) % 1) * 2 - 1) * 0.25)) * Math.exp(-t * 6.5) * intensity;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'sword_slash':
+      case 'swipe_fast': {
+        for (let i = 0; i < n; i++) {
+          const p = i / n;
+          const env = Math.sin(Math.PI * Math.pow(p, 0.5));
+          const cut = input.preset === 'sword_slash' ? 0.35 + 0.4 * (1 - p) : 0.2 + 0.35 * Math.sin(Math.PI * p);
+          lpL += cut * ((rand() * 2 - 1) - lpL);
+          const ring = input.preset === 'sword_slash' ? Math.sin(2 * Math.PI * 3100 * (i / SAMPLE_RATE)) * Math.exp(-p * 6) * 0.18 : 0;
+          left[i] = Math.tanh((lpL * 1.4 + ring) * env * intensity);
+          right[i] = Math.tanh((lpL * 1.2 + ring) * env * intensity);
+        }
+        break;
+      }
+      case 'glass_shatter': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const burst = (rand() * 2 - 1) * Math.exp(-t * 9) * 0.7;
+          const shards = Math.sin(2 * Math.PI * 3800 * t) * Math.exp(-t * 12) * 0.22 + Math.sin(2 * Math.PI * 5210 * t) * Math.exp(-t * 15) * 0.18 + Math.sin(2 * Math.PI * 6420 * t) * Math.exp(-t * 18) * 0.14;
+          const s = Math.tanh((burst + shards) * intensity);
+          left[i] = s;
+          right[i] = Math.tanh((burst * 0.9 + shards * 1.1) * intensity);
+        }
+        break;
+      }
+      case 'metal_clank': {
+        const partials = [420, 675, 1190, 1740, 2610];
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          let sum = 0;
+          for (const hz of partials) sum += Math.sin(2 * Math.PI * hz * t) * Math.exp(-t * (4 + hz / 600));
+          const s = Math.tanh((sum * 0.35 + (rand() * 2 - 1) * Math.exp(-t * 55) * 0.4) * intensity);
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'door_slam': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const thud = Math.sin(2 * Math.PI * (55 + 140 * Math.exp(-t * 18)) * t) * Math.exp(-t * 9);
+          const crack = (rand() * 2 - 1) * Math.exp(-t * 24) * 0.65;
+          const s = Math.tanh((thud * 1.6 + crack) * intensity);
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'clock_tick': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const sub = t % 0.5;
+          const s = sub < 0.03 ? ((rand() * 2 - 1) * 0.5 + Math.sin(2 * Math.PI * 1900 * sub) * 0.5) * Math.exp(-sub * 140) * intensity : 0;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'power_up':
+      case 'power_down': {
+        for (let i = 0; i < n; i++) {
+          const p = i / n;
+          const f = input.preset === 'power_up' ? 160 * Math.pow(7, p) : 1120 * Math.pow(0.14, p);
+          phase += (2 * Math.PI * f) / SAMPLE_RATE;
+          const s = (Math.sin(phase) * 0.5 + Math.sin(phase * 1.5) * 0.25) * Math.sin(Math.PI * Math.pow(p, 0.7)) * intensity;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'explosion':
+      case 'thunder': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const raw = rand() * 2 - 1;
+          lpL += (input.preset === 'thunder' ? 0.025 : 0.08 * Math.exp(-t * 0.8) + 0.015) * (raw - lpL);
+          const env = Math.min(1, t / 0.02) * Math.exp(-t * (input.preset === 'thunder' ? 1.15 : 2.1));
+          const rumble = Math.sin(2 * Math.PI * 46 * t) * env * 0.4;
+          const s = Math.tanh((lpL * 3.2 + rumble) * intensity);
+          left[i] = s;
+          right[i] = Math.tanh((lpL * 3.0 - rumble * 0.5) * intensity);
+        }
+        break;
+      }
+      case 'camera_flash': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const snap = (rand() * 2 - 1) * Math.exp(-t * 45) * 0.6;
+          const whine = Math.sin(2 * Math.PI * (2200 + 2800 * (t / durationSec)) * t) * Math.exp(-t * 2.5) * 0.14;
+          left[i] = Math.tanh((snap + whine) * intensity);
+          right[i] = Math.tanh((snap + whine) * intensity);
+        }
+        break;
+      }
+      case 'paper_flip': {
+        for (let i = 0; i < n; i++) {
+          const p = i / n;
+          lpL += 0.42 * ((rand() * 2 - 1) - lpL);
+          const env = Math.sin(Math.PI * p) * Math.pow(Math.sin(Math.PI * p), 0.7);
+          left[i] = lpL * env * intensity * 1.1;
+          right[i] = lpL * env * intensity * 0.95;
+        }
+        break;
+      }
+      case 'bubble_pop':
+      case 'water_drop': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const f = input.preset === 'water_drop' ? 480 + 820 * Math.pow(Math.min(1, t * 7), 1.6) : 260 + 620 * Math.pow(Math.min(1, t * 9), 1.4);
+          phase += (2 * Math.PI * f) / SAMPLE_RATE;
+          const s = Math.sin(phase) * Math.exp(-t * 16) * intensity * 0.85;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'splash': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const env = Math.min(1, t / 0.015) * Math.exp(-t * 4.2);
+          lpL += (0.28 + 0.18 * Math.sin(t * 19)) * ((rand() * 2 - 1) - lpL);
+          const plop = Math.sin(2 * Math.PI * (220 + 500 * Math.exp(-t * 12)) * t) * Math.exp(-t * 14) * 0.4;
+          left[i] = Math.tanh((lpL * 1.3 + plop) * env * intensity);
+          right[i] = Math.tanh((lpL * 1.1 + plop) * env * intensity);
+        }
+        break;
+      }
+      case 'suspense_sting': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const d = Math.sin(2 * Math.PI * 110 * t) + Math.sin(2 * Math.PI * 116.54 * t) + 0.5 * Math.sin(2 * Math.PI * 233.08 * t);
+          const env = Math.min(1, t / 0.05) * Math.exp(-t * 1.6);
+          const s = Math.tanh(d * 0.45 * env * intensity);
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'beep_censor': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const env = t < 0.01 ? t / 0.01 : t > durationSec - 0.01 ? (durationSec - t) / 0.01 : 1;
+          const s = Math.sin(2 * Math.PI * 1000 * t) * 0.65 * env * intensity;
+          left[i] = s;
+          right[i] = s;
         }
         break;
       }

@@ -82,7 +82,7 @@ export interface TimelineOverlay {
   width?: number;
   height?: number;
   opacity?: number; // 0..1
-  motion?: 'none' | 'slide_in_left' | 'slide_in_right' | 'slide_in_bottom' | 'float_bob';
+  motion?: 'none' | 'slide_in_left' | 'slide_in_right' | 'slide_in_bottom' | 'float_bob' | 'pop_in' | 'bounce' | 'shake_funny';
   chromaKey?: { color?: string; similarity?: number; blend?: number };
   blendMode?: 'normal' | 'screen' | 'add' | 'multiply' | 'overlay';
   loop?: boolean;
@@ -843,12 +843,20 @@ export async function editVideo(input: EditVideoInput): Promise<{
           ? `if(lt(t-${st},0.45),-w+((${baseX})+w)*((t-${st})/0.45),${baseX})`
           : ov.motion === 'slide_in_right'
           ? `if(lt(t-${st},0.45),W-(W-(${baseX}))*((t-${st})/0.45),${baseX})`
+          : ov.motion === 'shake_funny'
+          ? `(${baseX})+18*sin(t*68)`
           : baseX;
       const y =
         ov.motion === 'slide_in_bottom'
           ? `if(lt(t-${st},0.45),H-(H-(${baseY}))*((t-${st})/0.45),${baseY})`
           : ov.motion === 'float_bob'
           ? `(${baseY})+12*sin(t*3.2)`
+          : ov.motion === 'pop_in'
+          ? `if(lt(t-${st},0.22),(${baseY})+90*(1-(t-${st})/0.22),${baseY})`
+          : ov.motion === 'bounce'
+          ? `(${baseY})-abs(38*sin(t*7.5))`
+          : ov.motion === 'shake_funny'
+          ? `(${baseY})+14*cos(t*83)`
           : baseY;
 
       if (ov.blendMode && ov.blendMode !== 'normal') {

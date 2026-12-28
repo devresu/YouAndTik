@@ -5,7 +5,7 @@ description: Record screen/webcam/mic, analyze music beats, generate neural voic
 
 # YouAndTik Studio Workflow
 
-Use the `youandtik` MCP server tools (33 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
+Use the `youandtik` MCP server tools (37 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
 
 ## Recommended End-to-End Pipeline
 
@@ -14,12 +14,14 @@ Use the `youandtik` MCP server tools (33 tools) to handle real video production 
    - Call `list_connected_accounts` before attempting any upload. If none are connected, ask the user to open the YouAndTik desktop app → **Management**, click **YouTube** or **TikTok**, and sign in with their browser account (no API keys required).
 
 2. **Acquire source footage**
-   - **User provides a recording:** call `inspect_video`, `analyze_audio` (LUFS loudness, true peak, clipping, silence %, recommendations), and `detect_silence` to inspect resolution, fps, duration, codecs, audio health, and dead air.
+   - **User provides a long recording / VOD (hours of footage!):** call `scan_long_footage` first! It scans hours of audio + keyframe scene cuts in seconds/minutes, ranks top reactions/action bursts, generates ONE stamped contact sheet PNG so you can visually inspect highlights without reading thousands of frames, and optionally exports lossless `-c copy` sub-clips!
+   - **Short recording:** call `inspect_video`, `analyze_audio` (LUFS loudness, true peak, clipping, silence %, recommendations), and `detect_silence`.
    - **Record live:** call `list_capture_devices` (returns webcams, mics, virtual audio cables, and desktop resolution), then `record_media` (`screen`, `screen_with_audio`, `screen_webcam_pip`, `camera`, or `audio_only`). Pass `durationSec` to auto-stop, or use `action="start"` then `action="stop"`.
 
 3. **Create audio & timed narration**
-   - **Voiceover:** call `generate_voiceover` (uses neural `edge-tts` with Windows SAPI fallback). Keep the returned `audioPath` AND `words` / `transcriptPath` (`.words.json`) for perfectly synced kinetic captions.
-   - **Music & SFX:** call `generate_audio` (`kind="music"` or `kind="sfx"`) for copyright-free 44.1 kHz stereo WAV beds and hit cues (`whoosh`, `riser`, `impact_boom`, `bass_drop`, `glitch`, `pop`, `click`, `sparkle_chime`, `tape_stop`, `heartbeat`, `typing`, `camera_shutter`, `notification`, `sweep_up`, `sweep_down`; music: `lofi_chill`, `synth_pulse`, `dark_ambient`, `trap_beat`, `upbeat_electronic`, `cinematic_drone`, `tension_build`).
+   - **Voiceover:** call `generate_voiceover` (auto-selects ElevenLabs / OpenAI `gpt-4o-mini-tts` if keys are in `.env`, else upgraded native `en-US-BrianNeural` + natural sentence breath pauses + FFmpeg `studio_broadcast` vocal mastering EQ/de-ess/compressor!). Keep returned `audioPath` and `transcriptPath` (`.words.json`).
+   - **Huge SFX Library & Music:** call `generate_audio` (`45` offline procedural SFX including `vine_boom`, `airhorn`, `record_scratch`, `dramatic_dun`, `sad_trombone`, `boing`, `bonk`, `cash_register`, `level_up`, `laser_zap`, `glass_shatter`, `explosion`, `water_drop`, `splash`, etc. + `7` music beds), OR call `search_sfx` to search & download real CC sound effects across your local `sfx_library`, Freesound (if `FREESOUND_API_KEY`), and free Openverse Audio!
+   - **Reaction Images, Funny Emojis & Memes:** call `search_media` (searches local `reactions` folder, built-in 618×618 transparent OpenMoji pack for moods like `goofy`, `freaky`, `skull`, `shocked`, `clown`, `nerd`, `eyes`, `fire`, optional Giphy, and free Openverse Images). Pass `download=true` and `removeBackground=true` to strip solid borders into clean transparent PNG stickers, then overlay them in `edit_video` using `motion: "pop_in" | "bounce" | "shake_funny"`! Use `save_reaction_asset` to save custom user stickers/SFX permanently.
    - Use `mix_audio_tracks` when you need standalone audio stems with sidechain ducking and `-14 LUFS` normalization.
 
 4. **Craft reusable custom effects OR render VFX, shaders & beat-reactive motion graphics**
