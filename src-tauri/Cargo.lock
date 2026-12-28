@@ -4331,7 +4331,7 @@ dependencies = [
 
 [[package]]
 name = "youandtik"
-version = "1.0.0"
+version = "2.1.0"
 dependencies = [
  "rand",
  "serde",

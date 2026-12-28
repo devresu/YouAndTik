@@ -29,21 +29,26 @@ fn generate_token() -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+fn clean_path(p: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p
+}
+
 fn resolve_bridge_script() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("mcp-server").join("dist").join("bridge.js"));
-        if let Some(parent) = cwd.parent() {
-            candidates.push(parent.join("mcp-server").join("dist").join("bridge.js"));
-        }
-    }
-
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // Bundled release resources (Tauri puts resources right next to exe or under resources/)
             candidates.push(dir.join("mcp-server").join("dist").join("bridge.js"));
             candidates.push(dir.join("resources").join("mcp-server").join("dist").join("bridge.js"));
-            // Walk up from target/debug or target/release to workspace root
+            // Walk up from target/debug or target/release during dev
             let mut cursor = dir.to_path_buf();
             for _ in 0..4 {
                 if let Some(p) = cursor.parent() {
@@ -54,12 +59,19 @@ fn resolve_bridge_script() -> Option<PathBuf> {
         }
     }
 
-    candidates.into_iter().find(|p| p.is_file())
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("mcp-server").join("dist").join("bridge.js"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("mcp-server").join("dist").join("bridge.js"));
+        }
+    }
+
+    candidates.into_iter().map(clean_path).find(|p| p.is_file())
 }
 
 fn spawn_bridge(port: u16, token: &str) -> Result<Child, String> {
     let script = resolve_bridge_script().ok_or_else(|| {
-        "Could not locate mcp-server/dist/bridge.js. Run `npm run mcp:build` first.".to_string()
+        "Could not locate mcp-server/dist/bridge.js. Reinstall YouAndTik or run `npm run mcp:build`.".to_string()
     })?;
 
     let mut cmd = Command::new("node");

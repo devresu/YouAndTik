@@ -53,6 +53,40 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 
 ---
 
+## How to Install & Use (Windows — Easiest)
+
+### 1. Download & Install the App
+1. Go to the **[Releases page](https://github.com/devresu/YouAndTik/releases/latest)**.
+2. Download **`YouAndTik_2.1.0_x64-setup.exe`** and run the installer (bundles the desktop app, the 27-tool MCP server, FFmpeg, and FFprobe — no extra cloning or `npm install` required).
+   - **Prerequisites:** **Node.js 20+** (to run the bundled MCP server) and any **Chromium-based browser** (Chrome, Helium, Brave, Vivaldi, or Edge). Optional: `pip install edge-tts` for neural voiceovers (Windows built-in voices work offline as a fallback).
+
+### 2. Sign In to YouTube or TikTok (No API Keys Needed)
+1. Launch **YouAndTik**.
+2. Open the **Management** tab.
+3. Click **YouTube** or **TikTok** → click **Sign in with Google** or **Sign in with TikTok**.
+4. Your default browser opens in an isolated local profile. Sign in normally (2FA and passkeys work normally; YouAndTik never sees your password). Once logged in, your account saves locally and the login window closes automatically.
+5. Keep **AI posting** toggled **ON** for the account you want your AI agents to use.
+
+### 3. Connect to Claude or Antigravity
+1. Open the **Console** tab inside **YouAndTik**.
+2. Pick **Antigravity**, **Claude Desktop**, or **Claude Code**, and click **Copy** (the paths are pre-filled automatically for your install location!):
+   - **Claude Code:** paste the `claude mcp add ...` command into a terminal once.
+   - **Claude Desktop:** paste the JSON into `%APPDATA%\Claude\claude_desktop_config.json` and restart Claude Desktop.
+   - **Antigravity:** paste the JSON into `~/.gemini/antigravity/mcp_config.json` and reload.
+
+### 4. Ask the AI to Make, Edit, or Post Videos
+Once connected, watch every tool call stream live in the **Console** tab while you prompt your agent:
+
+- **Edit an existing recording:**
+  > *"Take `C:\Users\me\Videos\gameplay.mp4`, remove dead air/pauses, reframe it to a 9:16 Short with blurred background, add `hormozi_pop` captions, mix a `synth_pulse` beat underneath that ducks when I speak, blur the top-left corner, show me a contact sheet, and upload to YouTube as Private with a thumbnail."*
+- **Record Roblox (or any app) gameplay and edit it:**
+  > *"Start recording my Roblox window with `CABLE Output (VB-Audio Virtual Cable)` audio."* → *(play)* → *"Stop recording, cut boring pauses, add beat-synced zoom punches + a lightning VFX hit, build a `1280x720` thumbnail, and save it as a TikTok draft."*
+  *(Tip: YouAndTik records your screen/window while **you** play. To capture game sound instead of your mic, route game audio into VB-Audio Virtual Cable.)*
+- **Create a video from scratch:**
+  > *"Make a 20-second vertical YouTube Short about 3 facts about space. Generate a neural voiceover, a custom WebGL glowing portal shader behind it, synced karaoke captions, a lofi beat, a progress bar, and inspect the frames before posting."*
+
+---
+
 ## Install for Claude Code
 
 ### Option 1: Install as a Skill + Plugin (from GitHub)
