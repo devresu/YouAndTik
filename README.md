@@ -4,7 +4,7 @@ Turn **Claude Code**, **Claude Desktop**, and **Google Antigravity** into a comp
 
 Ships as:
 - **Universal AI Skill & Plugin** (compatible with **Claude Code** via `.claude-plugin/` + `skills/youandtik/SKILL.md` and **Google Antigravity** via `plugin.json` + `skills/youandtik/SKILL.md`).
-- **28-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
+- **32-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
 - **Monochrome Tauri v2 Desktop App** with **2 clean tabs**: **Console** (live SSE tool log, self-test, copyable agent configs) and **Management** (click **YouTube** or **TikTok** to sign straight into your account via your default browser — no OAuth API keys required).
 
 ---
@@ -47,10 +47,10 @@ Every animation below was **generated directly by YouAndTik's own MCP tools** �
 
 ```mermaid
 flowchart LR
-  A["Claude Code / Claude Desktop / Antigravity"] -- "MCP (stdio JSON-RPC)" --> B["YouAndTik MCP Server (23 tools)"]
+  A["Claude Code / Claude Desktop / Antigravity"] -- "MCP (stdio JSON-RPC)" --> B["YouAndTik MCP Server (32 tools)"]
   B --> C["Recorder (FFmpeg gdigrab + dshow)"]
   B --> D["Audio Studio (edge-tts + WAV Synth + Mixer)"]
-  B --> E["VFX Engine (Default Chromium Alpha Renderer)"]
+  B --> E["VFX Engine + Custom FX Library (Chromium Alpha + WebGL)"]
   B --> F["Timeline Editor (FFmpeg + libass)"]
   B --> G["Publisher (Saved Browser Session or OAuth API)"]
   B -. "events.jsonl" .-> H["Local Authenticated Bridge (127.0.0.1:47321)"]
@@ -58,7 +58,7 @@ flowchart LR
   I -- "Manage Accounts & Sign-In" --> G
 ```
 
-1. **AI agents talk over stdio MCP** (`mcp-server/dist/index.js`) using 23 real, strongly typed tools. Zero stdout pollution — every action logs cleanly to `%APPDATA%\YouAndTik\events.jsonl`.
+1. **AI agents talk over stdio MCP** (`mcp-server/dist/index.js`) using 32 real, strongly typed tools. Zero stdout pollution — every action logs cleanly to `%APPDATA%\YouAndTik\events.jsonl`.
 2. **The Desktop App** (Tauri v2 + React) spawns a per-session Bearer-authenticated local bridge that streams those events live over SSE into the **Console** tab so you can watch every render, recording, caption pass, and upload in real time.
 3. **No API keys needed to connect accounts:** in **Management**, you click **YouTube** or **TikTok** and sign in directly using your **default Chromium browser** (e.g., Helium, Chrome, Brave, Vivaldi, Edge) inside an isolated profile folder (`%APPDATA%\YouAndTik\profiles\<accountId>`). Your password is never seen by YouAndTik; only the isolated browser session is stored locally (and deleted if you disconnect). Optional OAuth API mode (`YOUTUBE_CLIENT_ID` / `TIKTOK_CLIENT_KEY` in `.env`) is tucked inside a collapsed *Advanced* drawer for power users.
 
@@ -73,7 +73,7 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 | **Record** | Bundled `ffmpeg` (`gdigrab` + `dshow`) | Captures desktop screen, window/region, webcam, mic, or **screen + webcam PiP + mic** simultaneously. Supports fixed duration or clean `start`/`stop` (sends `q` so MP4 finalizes cleanly). |
 | **Jump-Cuts** | FFmpeg `silencedetect` | Finds pauses/dead air, pads consonants so speech never clips, merges overlapping keep-segments, and cuts dead air automatically while preserving transitions. |
 | **Reframe & Crop** | FFmpeg `scale` / `crop` / `boxblur` | Converts between `9:16`, `16:9`, `1:1`, `4:5`, or custom dimensions with `crop_center`, `blur_background` (blurred zoomed fill behind sharp foreground), `fit_pad`, or exact pixel crops. |
-| **Transitions & Grade** | FFmpeg `xfade` + `acrossfade` + `eq` / `colorbalance` / `curves` | 17 smooth transitions (`slideleft`, `fadeblack`, `wipeleft`, `circleopen`, `pixelize`, `zoomin`, `dissolve`, etc.) + 9 color presets (`cinematic_teal_orange`, `moody_dark`, `cyberpunk_neon`, `vintage_film`, `noir_bw`, etc.) + vignette, grain, sharpness. |
+| **Transitions & Grade** | FFmpeg `xfade` + `acrossfade` + `eq` / `colorbalance` / `curves` | 17 smooth transitions (`slideleft`, `fadeblack`, `wipeleft`, `circleopen`, `pixelize`, `zoomin`, `dissolve`, etc.) + 13 color presets (`auto_enhance`, `cinematic_teal_orange`, `moody_dark`, `cyberpunk_neon`, `vintage_film`, `noir_bw`, `duotone_bw_red`, `sunset_glow`, `arctic_cool`, `pastel_soft`, `high_contrast_punch`, etc.) + vignette, grain, sharpness. |
 | **Voiceover** | `edge-tts` (Windows SAPI fallback) | Generates natural neural narration MP3 **plus exact millisecond word-by-word timestamps (`.words.json`)**. |
 | **Music & SFX** | Pure-Node 44.1 kHz Stereo WAV Synth | Synthesizes copyright-free audio instantaneously (no downloads): **15 SFX** (`whoosh`, `riser`, `impact_boom`, `bass_drop`, `glitch`, `pop`, `click`, `sparkle_chime`, `tape_stop`, `heartbeat`, `typing`, `camera_shutter`, `notification`, `sweep_up`, `sweep_down`) & **7 music styles** (`lofi_chill`, `synth_pulse`, `dark_ambient`, `trap_beat`, `upbeat_electronic`, `cinematic_drone`, `tension_build`). |
 | **Audio Mixing** | FFmpeg `sidechaincompress` + `loudnorm` | Auto-ducks background music whenever voice speaks, applies denoise/reverb/speed (`atempo` chains for `0.25x`–`4x`), fades, and normalizes loudness to **`-14 LUFS`** (YouTube/TikTok standard). |
@@ -81,7 +81,8 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 | **Beat Sync & Multi-Screen** | Pure-Node DSP + FFmpeg `overlay` | `analyze_audio_beats` extracts real 3-band energy (bass/mid/high), BPM, and drop timestamps for `autoBeatSync` punches/flashes/shakes/glitches and reactive VFX; `create_split_screen` builds `side_by_side`, `top_bottom`, `triple_stack`, and `grid_2x2` edits with labels. |
 | **Animated Captions & Exports** | `libass` (`.ass` subtitles) + SRT/VTT | Burns word-synced kinetic captions directly in FFmpeg (`hormozi_pop`, `karaoke_fill`, `neon_glow`, `clean_minimal`, `typewriter`, `comic_slam`, `cinema_sub`), exports `.srt`/`.vtt`/`.ass`, and generates valid YouTube description chapters. |
 | **Overlays, Masks & VFX FX** | FFmpeg `overlay` / `chromakey` / `rgbashift` / `zoompan` | Composites alpha VFX, looped static PNG logos with motion (`slide_in_left`/`right`/`bottom`, `float_bob`), green-screen clips, blend modes (`screen`, `add`, `multiply`, `overlay`), `privacyBlurs` (redact secrets/faces), `spotlights`, 13 color grades, `anamorphicBars` (2.39:1), progress bars, and live audio waveforms. |
-| **Visual QA & Thumbnail** | FFmpeg `xstack` + Chromium | Extracts PNG keyframes + tiled contact sheets so the AI can visually review its edit, and renders crisp **`1280x720` YouTube thumbnails** (`left_bold`, `center_impact`, `split_contrast`). |
+| **Custom FX Library (Craft Your Own Tools)** | `%APPDATA%\YouAndTik\effects\*.json` + Chromium/FFmpeg | `craft_effect`, `list_custom_effects`, `render_custom_effect`, and `delete_custom_effect` let the AI **build, validate with a live preview PNG, save, parameterize, and reuse** its own `canvas_vfx`, `glsl_shader`, and `ffmpeg_filter` effects with `{{param}}` / `window.__PARAMS`. |
+| **Visual QA, Thumbnails & Publishing** | FFmpeg `xstack` + Chromium + Studio uploaders | Extracts PNG keyframes + tiled contact sheets, renders `1280x720` thumbnails (`left_bold`, `center_impact`, `split_contrast`, or full `custom_html`), and **uploads custom thumbnails / TikTok covers in both browser sign-in mode and OAuth API mode**. |
 
 > You can also hand **any existing recording** (`.mp4`, `.mov`, `.mkv`, etc.) straight to the AI and ask it to cut dead air, reframe to vertical, add captions/music/VFX, create a thumbnail, and post it.
 
@@ -91,7 +92,7 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 
 ### 1. Download & Install the App
 1. Go to the **[Releases page](https://github.com/devresu/YouAndTik/releases/latest)**.
-2. Download **`YouAndTik_2.1.0_x64-setup.exe`** and run the installer (bundles the desktop app, the 27-tool MCP server, FFmpeg, and FFprobe — no extra cloning or `npm install` required).
+2. Download **`YouAndTik_2.1.0_x64-setup.exe`** and run the installer (bundles the desktop app, FFmpeg, and FFprobe — no extra cloning or `npm install` required; the `v2.1.0` installer predates `v2.3` source additions like the Custom FX Library and browser thumbnail uploads, so build from source below to get all 32 tools).
    - **Prerequisites:** **Node.js 20+** (to run the bundled MCP server) and any **Chromium-based browser** (Chrome, Helium, Brave, Vivaldi, or Edge). Optional: `pip install edge-tts` for neural voiceovers (Windows built-in voices work offline as a fallback).
 
 ### 2. Sign In to YouTube or TikTok (No API Keys Needed)
@@ -254,13 +255,14 @@ npm run tauri dev
 
 ---
 
-## All 28 MCP Tools
+## All 32 MCP Tools
 
 | Category | Tools |
 | --- | --- |
 | **Accounts & System** | `list_connected_accounts`, `get_account_status`, `check_video_tools`, `list_recent_activity` |
 | **Recording & Analysis** | `list_capture_devices`, `record_media`, `detect_silence`, `extract_frames` |
 | **Audio & Voice Studio** | `list_voices`, `generate_voiceover`, `generate_audio`, `mix_audio_tracks`, `extract_audio`, `analyze_audio`, `analyze_audio_beats` |
+| **Custom FX Library** | `craft_effect`, `list_custom_effects`, `render_custom_effect`, `delete_custom_effect` |
 | **VFX, Shaders & Thumbnails** | `create_vfx_animation`, `generate_captions_file`, `export_subtitles`, `generate_chapters`, `create_thumbnail` |
 | **Editing & Inspection** | `edit_video`, `create_split_screen`, `create_video`, `inspect_video` |
 | **Publishing** | `upload_youtube_video`, `query_tiktok_creator_info`, `upload_tiktok_video`, `check_tiktok_publish_status` |

@@ -379,10 +379,11 @@ function escapeHtml(raw: string): string {
 }
 
 function buildShaderHtml(fragSource: string, width: number, height: number, accentHex: string): string {
-  const clean = accentHex.replace('#', '');
+  const raw = accentHex.replace('#', '');
+  const clean = raw.length === 3 ? raw.split('').map((c) => c + c).join('') : raw;
   const r = ((parseInt(clean.slice(0, 2), 16) || 0) / 255).toFixed(4);
-  const g = ((parseInt(clean.slice(2, 4), 16) || 245) / 255).toFixed(4);
-  const b = ((parseInt(clean.slice(4, 6), 16) || 255) / 255).toFixed(4);
+  const g = ((parseInt(clean.slice(2, 4), 16) || 0) / 255).toFixed(4);
+  const b = ((parseInt(clean.slice(4, 6), 16) || 0) / 255).toFixed(4);
   return `<!doctype html>
 <html>
 <head><meta charset="utf-8" />
@@ -1178,7 +1179,8 @@ export interface CreateThumbnailInput {
   badgeText?: string;
   accentColor?: string;
   backgroundColor?: string;
-  layout?: 'left_bold' | 'center_impact' | 'split_contrast';
+  layout?: 'left_bold' | 'center_impact' | 'split_contrast' | 'custom_html';
+  customHtml?: string; // Full 1280x720 HTML/CSS/SVG/Canvas thumbnail (supports {{bgDataUrl}} placeholder)
   outputFileName?: string;
   outputPath?: string;
 }
@@ -1225,7 +1227,10 @@ export async function createThumbnail(input: CreateThumbnailInput): Promise<{ ou
         ? `linear-gradient(112deg, rgba(9,9,11,0.96) 0%, rgba(9,9,11,0.94) 50%, ${accent}22 50.5%, rgba(0,0,0,0.12) 100%)`
         : 'linear-gradient(95deg, rgba(0,0,0,0.9) 0%, rgba(0,0,0,0.58) 55%, rgba(0,0,0,0.18) 100%)';
 
-    const html = `<!doctype html>
+    const html =
+      layout === 'custom_html' && input.customHtml?.trim()
+        ? input.customHtml.replace(/\{\{\s*bgDataUrl\s*\}\}/g, bgDataUrl)
+        : `<!doctype html>
 <html>
 <head><meta charset="utf-8" />
 <style>

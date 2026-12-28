@@ -24,6 +24,12 @@ import {
   exportSubtitlesFile,
   generateYouTubeChapters,
 } from './core/editor-pro.js';
+import {
+  craftEffect,
+  deleteCustomEffect,
+  listCustomEffects,
+  renderCustomEffect,
+} from './core/fx-library.js';
 import { getStudioSubdir, safeFileName } from './core/media-bin.js';
 import { testAccountConnection } from './core/oauth.js';
 import {
@@ -122,7 +128,7 @@ const captionOptionsSchema = z.object({
 
 const server = new McpServer({
   name: 'youandtik',
-  version: '2.1.0',
+  version: '2.3.0',
 });
 
 /* ---------------- 1. Accounts & System ---------------- */
@@ -658,8 +664,105 @@ server.tool(
 );
 
 server.tool(
+  'craft_effect',
+  'Author, test-render, and save a reusable custom effect into your personal YouAndTik FX Library (%APPDATA%\\YouAndTik\\effects\\). Supports 3 authoring modes: "canvas_vfx" (HTML/Canvas/SVG with window.YTVFX v2.2 auto-injected, window.__PARAMS, and {{param}} placeholders), "glsl_shader" (WebGL fragment shader with premultiplied vec4(col*a, a) alpha and {{param}} placeholders), or "ffmpeg_filter" (linear FFmpeg -vf filter chain with {{param}} placeholders). Validates with a real preview render by default before saving.',
+  {
+    id: z.string().min(2).max(48).describe('Unique lowercase slug, e.g. "cyber_pulse_ring" or "film_teal_grade"'),
+    name: z.string().min(1).max(80).describe('Human-readable effect name'),
+    kind: z.enum(['canvas_vfx', 'glsl_shader', 'ffmpeg_filter']),
+    description: z.string().min(1).max(400).describe('What this effect does and when to use it'),
+    tags: z.array(z.string()).max(12).optional(),
+    params: z
+      .array(
+        z.object({
+          name: z.string().min(1).max(40),
+          type: z.enum(['string', 'number', 'color', 'boolean']),
+          default: z.union([z.string(), z.number(), z.boolean()]),
+          description: z.string().optional(),
+        })
+      )
+      .optional()
+      .describe('Configurable parameters exposed via window.__PARAMS and {{param}} substitution'),
+    code: z.string().min(1).describe('HTML/Canvas (must define window.__setTime), GLSL fragment shader, or linear FFmpeg -vf filter expression'),
+    defaultDurationSec: z.number().min(0.4).max(30).optional(),
+    defaultWidth: z.number().int().min(128).max(3840).optional(),
+    defaultHeight: z.number().int().min(128).max(3840).optional(),
+    defaultFps: z.number().int().min(12).max(60).optional(),
+    validateRender: z.boolean().default(true).describe('Test-render a real preview PNG before saving to catch syntax/compile errors'),
+  },
+  async (params) => {
+    try {
+      return okJson(await craftEffect(params));
+    } catch (err) {
+      logEvent('error', 'vfx', 'craft_effect_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'list_custom_effects',
+  'List all reusable custom effects saved in your YouAndTik FX Library, optionally filtered by kind (canvas_vfx, glsl_shader, ffmpeg_filter).',
+  {
+    kind: z.enum(['canvas_vfx', 'glsl_shader', 'ffmpeg_filter']).optional(),
+  },
+  async ({ kind }) => {
+    try {
+      const effects = listCustomEffects(kind);
+      return okJson({ count: effects.length, effects });
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'render_custom_effect',
+  'Render a saved custom effect from your FX Library with optional parameter overrides, beat reactivity (audioPath), and sub-frame motion blur. For "canvas_vfx" and "glsl_shader" outputs alpha .webm/.mov or .mp4; for "ffmpeg_filter" applies the saved filter directly onto inputVideoPath.',
+  {
+    id: z.string().describe('Saved effect id from list_custom_effects'),
+    params: z.record(z.union([z.string(), z.number(), z.boolean()])).optional().describe('Override any declared parameters'),
+    durationSec: z.number().min(0.4).max(30).optional(),
+    width: z.number().int().min(128).max(3840).optional(),
+    height: z.number().int().min(128).max(3840).optional(),
+    fps: z.number().int().min(12).max(60).optional(),
+    outputFormat: z.enum(['webm_alpha', 'mov_alpha', 'mp4']).optional(),
+    backgroundColor: z.string().optional(),
+    audioPath: z.string().optional().describe('Optional audio file for real-time beat reactivity'),
+    motionBlurSamples: z.number().int().min(1).max(4).optional(),
+    createPreviewSheet: z.boolean().default(true),
+    inputVideoPath: z.string().optional().describe('Required when rendering an ffmpeg_filter effect'),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await renderCustomEffect(params));
+    } catch (err) {
+      logEvent('error', 'vfx', 'render_custom_effect_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'delete_custom_effect',
+  'Delete a saved custom effect (and its preview image) from your YouAndTik FX Library.',
+  {
+    id: z.string().describe('Saved effect id to remove'),
+  },
+  async ({ id }) => {
+    try {
+      return okJson(deleteCustomEffect(id));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
   'create_thumbnail',
-  'Generate a crisp 1280x720 YouTube thumbnail PNG from a video frame (or custom image/gradient) with bold outlined title, badge pill, subtitle, vignette, and contrast boost.',
+  'Generate a crisp 1280x720 YouTube thumbnail PNG (or TikTok cover image) from a video frame, custom image, gradient, or completely custom HTML/CSS/SVG/Canvas markup (layout="custom_html" with {{bgDataUrl}} placeholder).',
   {
     videoPath: z.string().optional().describe('Extract background frame from this video'),
     frameTimeSec: z.number().min(0).optional(),
@@ -669,7 +772,8 @@ server.tool(
     badgeText: z.string().max(24).optional(),
     accentColor: z.string().optional(),
     backgroundColor: z.string().optional(),
-    layout: z.enum(['left_bold', 'center_impact', 'split_contrast']).default('left_bold'),
+    layout: z.enum(['left_bold', 'center_impact', 'split_contrast', 'custom_html']).default('left_bold'),
+    customHtml: z.string().optional().describe('Full 1280x720 HTML/CSS/SVG/Canvas thumbnail when layout="custom_html" (supports {{bgDataUrl}})'),
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
@@ -957,7 +1061,7 @@ server.tool(
 
 server.tool(
   'upload_youtube_video',
-  'Upload a video to a connected YouTube account (uses your saved browser session by default, or YouTube Data API v3 for OAuth accounts). Requires AI posting enabled in YouAndTik Management.',
+  'Upload a video (and optional custom thumbnail via thumbnailPath) to a connected YouTube account in either browser sign-in mode (YouTube Studio) or OAuth API mode (YouTube Data API v3). Requires AI posting enabled in YouAndTik Management.',
   {
     accountId: z.string().optional(),
     filePath: z.string(),
@@ -967,7 +1071,7 @@ server.tool(
     categoryId: z.string().optional(),
     privacyStatus: z.enum(['private', 'unlisted', 'public']).optional(),
     madeForKids: z.boolean().optional(),
-    thumbnailPath: z.string().optional(),
+    thumbnailPath: z.string().optional().describe('Optional .png/.jpg/.webp custom thumbnail (uploaded in both browser session & OAuth API modes)'),
     publishAt: z.string().optional(),
   },
   async (params) => {
@@ -1002,7 +1106,7 @@ server.tool(
 
 server.tool(
   'upload_tiktok_video',
-  'Upload an MP4 video to a connected TikTok account (uses your saved browser session by default, or TikTok Content Posting API v2 for OAuth accounts). Requires AI posting enabled in YouAndTik Management.',
+  'Upload an MP4 video (and optional custom cover image via thumbnailPath in browser session mode) to a connected TikTok account (saved browser session by default, or TikTok Content Posting API v2 for OAuth accounts). Requires AI posting enabled in YouAndTik Management.',
   {
     accountId: z.string().optional(),
     filePath: z.string(),
@@ -1015,6 +1119,7 @@ server.tool(
     disableDuet: z.boolean().optional(),
     disableStitch: z.boolean().optional(),
     videoCoverTimestampMs: z.number().int().min(0).optional(),
+    thumbnailPath: z.string().optional().describe('Optional .png/.jpg/.webp custom cover image uploaded via TikTok Studio "Edit cover" (browser session mode)'),
     pollStatus: z.boolean().optional(),
   },
   async (params) => {
@@ -1051,7 +1156,7 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.1 (28 tools).');
+  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.3 (32 tools).');
 }
 
 main().catch((err) => {

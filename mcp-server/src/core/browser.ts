@@ -724,6 +724,7 @@ export async function uploadYouTubeViaBrowser(input: {
   title: string;
   description?: string;
   tags?: string[];
+  thumbnailPath?: string;
   privacyStatus?: 'private' | 'unlisted' | 'public';
   madeForKids?: boolean;
 }): Promise<{
@@ -732,6 +733,8 @@ export async function uploadYouTubeViaBrowser(input: {
   videoId?: string;
   url?: string;
   privacyStatus: string;
+  thumbnailUploaded: boolean;
+  thumbnailWarning?: string;
   method: 'browser_session';
 }> {
   const account = resolveAccount('youtube', input.accountId);
@@ -802,6 +805,44 @@ export async function uploadYouTubeViaBrowser(input: {
       }
     }
 
+    // Optional custom thumbnail upload right inside YouTube Studio
+    let thumbnailUploaded = false;
+    let thumbnailWarning: string | undefined;
+    if (input.thumbnailPath) {
+      const thumbPath = path.resolve(input.thumbnailPath);
+      if (!fs.existsSync(thumbPath)) {
+        thumbnailWarning = `Thumbnail file not found: ${thumbPath}`;
+      } else if (!/\.(png|jpe?g|webp)$/i.test(thumbPath)) {
+        thumbnailWarning = 'Thumbnail must be a .png, .jpg, .jpeg, or .webp image.';
+      } else {
+        try {
+          const thumbInput = page
+            .locator('ytcp-thumbnail-uploader input[type="file"], #file-loader, input[type="file"][accept*="image"]')
+            .first();
+          await thumbInput.waitFor({ state: 'attached', timeout: 8000 });
+          await thumbInput.setInputFiles(thumbPath);
+          await new Promise((r) => setTimeout(r, 1500));
+          // Verify whether YouTube Studio showed a verification/error banner
+          const verifyPrompt = await page
+            .locator('ytcp-dialog:has-text("Verify"), div:has-text("gain access to use custom thumbnails")')
+            .first()
+            .isVisible({ timeout: 1000 })
+            .catch(() => false);
+          if (verifyPrompt) {
+            thumbnailWarning =
+              'YouTube requires phone verification on this channel to attach custom thumbnails.';
+            logEvent('warn', 'youtube', 'thumbnail_verify_needed', thumbnailWarning, { accountId: account.id });
+          } else {
+            thumbnailUploaded = true;
+            logEvent('info', 'youtube', 'thumbnail_attached', `Attached thumbnail ${path.basename(thumbPath)} in YouTube Studio.`);
+          }
+        } catch (err) {
+          thumbnailWarning = `Could not attach thumbnail automatically in YouTube Studio: ${err instanceof Error ? err.message : String(err)}`;
+          logEvent('warn', 'youtube', 'thumbnail_failed', thumbnailWarning, { accountId: account.id });
+        }
+      }
+    }
+
     // Audience (Made for kids)
     const kidsName = input.madeForKids
       ? 'VIDEO_MADE_FOR_KIDS_MFK'
@@ -865,11 +906,12 @@ export async function uploadYouTubeViaBrowser(input: {
     const idMatch = videoUrl?.match(/(?:youtu\.be\/|v=)([A-Za-z0-9_-]{6,})/);
     const videoId = idMatch?.[1];
 
-    logEvent('success', 'youtube', 'upload_complete', `Published "${input.title}" via YouTube Studio (${privacy})${videoUrl ? `: ${videoUrl}` : ''}.`, {
+    logEvent('success', 'youtube', 'upload_complete', `Published "${input.title}" via YouTube Studio (${privacy})${thumbnailUploaded ? ' + thumbnail' : ''}${videoUrl ? `: ${videoUrl}` : ''}.`, {
       accountId: account.id,
       videoId,
       url: videoUrl,
       privacy,
+      thumbnailUploaded,
     });
 
     return {
@@ -878,6 +920,8 @@ export async function uploadYouTubeViaBrowser(input: {
       videoId,
       url: videoUrl,
       privacyStatus: privacy,
+      thumbnailUploaded,
+      thumbnailWarning,
       method: 'browser_session',
     };
   } finally {
@@ -891,11 +935,14 @@ export async function uploadTikTokViaBrowser(input: {
   mode?: 'inbox_draft' | 'direct_post';
   title?: string;
   privacyLevel?: string;
+  thumbnailPath?: string;
 }): Promise<{
   accountId: string;
   accountName: string;
   mode: 'inbox_draft' | 'direct_post';
   status: string;
+  coverUploaded: boolean;
+  coverWarning?: string;
   method: 'browser_session';
 }> {
   const account = resolveAccount('tiktok', input.accountId);
@@ -948,6 +995,45 @@ export async function uploadTikTokViaBrowser(input: {
       await page.keyboard.press('Control+A');
       await page.keyboard.press('Backspace');
       await page.keyboard.insertText(input.title.slice(0, 2200));
+    }
+
+    // Optional custom cover image upload inside TikTok Studio
+    let coverUploaded = false;
+    let coverWarning: string | undefined;
+    if (input.thumbnailPath) {
+      const coverPath = path.resolve(input.thumbnailPath);
+      if (!fs.existsSync(coverPath)) {
+        coverWarning = `Cover image not found: ${coverPath}`;
+      } else if (!/\.(png|jpe?g|webp)$/i.test(coverPath)) {
+        coverWarning = 'Cover image must be a .png, .jpg, .jpeg, or .webp image.';
+      } else {
+        try {
+          const editCoverBtn = page.locator('div:text-is("Edit cover"), button:has-text("Edit cover")').first();
+          if (await editCoverBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
+            await editCoverBtn.click();
+            await new Promise((r) => setTimeout(r, 800));
+            const uploadTab = page.locator('div:text-is("Upload cover"), button:has-text("Upload cover")').first();
+            if (await uploadTab.isVisible({ timeout: 3000 }).catch(() => false)) {
+              await uploadTab.click();
+            }
+            const imgInput = page.locator('input[type="file"][accept*="image"]').first();
+            await imgInput.waitFor({ state: 'attached', timeout: 5000 });
+            await imgInput.setInputFiles(coverPath);
+            await new Promise((r) => setTimeout(r, 1200));
+            const confirmBtn = page.locator('button:text-is("Confirm"), button:text-is("Save")').first();
+            if (await confirmBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+              await confirmBtn.click();
+              await new Promise((r) => setTimeout(r, 800));
+            }
+            coverUploaded = true;
+            logEvent('info', 'tiktok', 'thumbnail_attached', `Uploaded custom cover ${path.basename(coverPath)} in TikTok Studio.`);
+          } else {
+            coverWarning = 'TikTok Studio "Edit cover" button was not found on this page version.';
+          }
+        } catch (err) {
+          coverWarning = `Could not upload custom cover: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
     }
 
     // Select privacy dropdown option when direct posting with explicit privacyLevel
@@ -1006,6 +1092,8 @@ export async function uploadTikTokViaBrowser(input: {
       accountName: account.displayName,
       mode,
       status,
+      coverUploaded,
+      coverWarning,
       method: 'browser_session',
     };
   } finally {

@@ -293,35 +293,60 @@ function buildColorGradeFilter(input: EditVideoInput): string[] {
 
 function buildTimedVfxFilters(events: TimedVfxEvent[], width: number, height: number, fps: number): string[] {
   const filters: string[] = [];
+  const zoomEvents = events.filter((ev) => ev.type === 'zoom_punch');
+  const shakeEvents = events.filter((ev) => ev.type === 'camera_shake');
+
+  // Combine ALL zoom_punch events into ONE zoompan filter (avoids jitter & huge slowdowns on autoBeatSync!)
+  if (zoomEvents.length > 0) {
+    const terms = zoomEvents.map((ev) => {
+      const s = Math.max(0, ev.startSec);
+      const e = Math.max(s + 0.05, ev.endSec);
+      const k = Math.max(0.2, Math.min(2.0, ev.intensity ?? 1.0));
+      const zBoost = Math.min(0.4, 0.16 * k).toFixed(3);
+      const span = Math.max(0.05, e - s).toFixed(3);
+      return `if(between(in_time,${s.toFixed(3)},${e.toFixed(3)}),${zBoost}*sin(3.14159*(in_time-${s.toFixed(3)})/${span}),0)`;
+    });
+    filters.push(
+      `zoompan=z='1+min(0.45,${terms.join('+')})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps}`
+    );
+  }
+
+  // Combine ALL camera_shake events into ONE scale+crop filter with clamped bounds
+  if (shakeEvents.length > 0) {
+    const maxPx = Math.max(
+      ...shakeEvents.map((ev) => Math.max(4, Math.round(14 * Math.max(0.2, Math.min(2.0, ev.intensity ?? 1.0)))))
+    );
+    const dxTerms = shakeEvents.map((ev) => {
+      const s = Math.max(0, ev.startSec);
+      const e = Math.max(s + 0.05, ev.endSec);
+      const px = Math.max(4, Math.round(14 * Math.max(0.2, Math.min(2.0, ev.intensity ?? 1.0))));
+      return `if(between(t,${s.toFixed(3)},${e.toFixed(3)}),${px}*sin(t*73),0)`;
+    });
+    const dyTerms = shakeEvents.map((ev) => {
+      const s = Math.max(0, ev.startSec);
+      const e = Math.max(s + 0.05, ev.endSec);
+      const px = Math.max(4, Math.round(14 * Math.max(0.2, Math.min(2.0, ev.intensity ?? 1.0))));
+      return `if(between(t,${s.toFixed(3)},${e.toFixed(3)}),${px}*cos(t*97),0)`;
+    });
+    filters.push(
+      `scale=${width + maxPx * 2}:${height + maxPx * 2}`,
+      `crop=${width}:${height}:x='clip(${maxPx}+${dxTerms.join('+')},0,${maxPx * 2})':y='clip(${maxPx}+${dyTerms.join('+')},0,${maxPx * 2})'`
+    );
+  }
+
   for (const ev of events) {
+    if (ev.type === 'zoom_punch' || ev.type === 'camera_shake') continue;
     const s = Math.max(0, ev.startSec);
     const e = Math.max(s + 0.05, ev.endSec);
     const en = `between(t,${s.toFixed(3)},${e.toFixed(3)})`;
     const k = Math.max(0.2, Math.min(2.0, ev.intensity ?? 1.0));
     switch (ev.type) {
-      case 'zoom_punch': {
-        // Smooth bell-curve ease in/out zoom punch instead of a jarring step cut!
-        const zBoost = Math.min(0.4, 0.16 * k).toFixed(3);
-        const span = Math.max(0.05, e - s).toFixed(3);
-        filters.push(
-          `zoompan=z='if(between(in_time,${s.toFixed(3)},${e.toFixed(3)}),1+${zBoost}*sin(3.14159*(in_time-${s.toFixed(3)})/${span}),1)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps}`
-        );
-        break;
-      }
       case 'vhs_retro': {
         const shift = Math.max(2, Math.round(7 * k));
         filters.push(
           `rgbashift=rh=-${shift}:bh=${shift}:enable='${en}'`,
           `noise=alls=${Math.round(16 * k)}:allf=t+u:enable='${en}'`,
           `eq=contrast=0.95:saturation=0.82:enable='${en}'`
-        );
-        break;
-      }
-      case 'camera_shake': {
-        const px = Math.max(4, Math.round(14 * k));
-        filters.push(
-          `scale=${width + px * 2}:${height + px * 2}`,
-          `crop=${width}:${height}:x='if(${en},${px}+${px}*sin(t*73),${px})':y='if(${en},${px}+${px}*cos(t*97),${px})'`
         );
         break;
       }
@@ -746,7 +771,7 @@ export async function editVideo(input: EditVideoInput): Promise<{
       const by = Math.max(0, Math.min(height - 16, Math.round(b.y)));
       const bw = Math.max(16, Math.min(width - bx, Math.round(b.width)));
       const bh = Math.max(16, Math.min(height - by, Math.round(b.height)));
-      const sigma = Math.max(4, Math.min(40, Math.round(b.sigma ?? 20)));
+      const sigma = Math.max(4, Math.min(40, Math.min(bw, bh), Math.round(b.sigma ?? 20)));
       const en =
         b.startSec !== undefined || b.endSec !== undefined
           ? `:enable='between(t,${(b.startSec ?? 0).toFixed(3)},${(b.endSec ?? totalDur).toFixed(3)})'`
