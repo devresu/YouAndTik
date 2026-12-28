@@ -1264,8 +1264,9 @@ export async function extractFrames(input: {
   const resolved = path.resolve(input.videoPath);
   if (!fs.existsSync(resolved)) throw new Error(`Video not found: ${resolved}`);
   const ffmpeg = await requireFfmpeg();
+  const webmDec = path.extname(resolved).toLowerCase() === '.webm' ? ['-c:v', 'libvpx-vp9'] : [];
 
-  const probe = await runCommand(ffmpeg, ['-i', resolved], 10_000);
+  const probe = await runCommand(ffmpeg, [...webmDec, '-i', resolved], 10_000);
   const dm = probe.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
   const dur = dm ? Number(dm[1]) * 3600 + Number(dm[2]) * 60 + Number(dm[3]) : 5;
 
@@ -1283,7 +1284,7 @@ export async function extractFrames(input: {
 
   for (let i = 0; i < times.length; i++) {
     const p = path.join(outDir, `${stem}-f${i + 1}.png`);
-    const r = await runCommand(ffmpeg, ['-y', '-ss', String(times[i]), '-i', resolved, '-frames:v', '1', p], 30_000);
+    const r = await runCommand(ffmpeg, ['-y', '-ss', String(times[i]), ...webmDec, '-i', resolved, '-frames:v', '1', p], 30_000);
     if (r.code === 0 && fs.existsSync(p)) frames.push(p);
   }
 

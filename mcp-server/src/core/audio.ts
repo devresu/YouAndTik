@@ -846,3 +846,103 @@ export async function extractAudioFromVideo(
   const durationSec = Math.round((await getAudioDurationSec(dest)) * 100) / 100;
   return { audioPath: dest, durationSec };
 }
+
+export interface AudioAnalysisReport {
+  filePath: string;
+  durationSec: number;
+  codec?: string;
+  sampleRate?: number;
+  channels?: number;
+  integratedLufs?: number;
+  loudnessRangeLu?: number;
+  truePeakDb?: number;
+  rmsLevelDb?: number;
+  peakLevelDb?: number;
+  isClipping: boolean;
+  silentSegmentCount: number;
+  silentPercent: number;
+  recommendations: string[];
+}
+
+export async function analyzeAudioQuality(filePath: string): Promise<AudioAnalysisReport> {
+  const resolved = path.resolve(filePath);
+  if (!fs.existsSync(resolved)) throw new Error(`File not found: ${resolved}`);
+  const ffmpeg = await requireFfmpeg();
+
+  // Inspect stream metadata + run ebur128 + astats + silencedetect in a single fast pass
+  const res = await runCommand(
+    ffmpeg,
+    [
+      '-hide_banner',
+      '-i', resolved,
+      '-af', 'silencedetect=noise=-32dB:d=0.45,astats=metadata=1:reset=0,ebur128=peak=true',
+      '-f', 'null',
+      '-',
+    ],
+    120_000
+  );
+
+  const err = res.stderr;
+  const durM = err.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  const durationSec = durM ? Math.round((Number(durM[1]) * 3600 + Number(durM[2]) * 60 + Number(durM[3])) * 100) / 100 : 0;
+  const streamM = err.match(/Audio:\s*([^,\s]+),\s*(\d+)\s*Hz,\s*([^,\s]+)/);
+  const codec = streamM?.[1];
+  const sampleRate = streamM ? Number(streamM[2]) : undefined;
+  const channels = streamM ? (/mono/i.test(streamM[3]) ? 1 : /stereo/i.test(streamM[3]) ? 2 : undefined) : undefined;
+
+  // ebur128 prints running frames followed by a final Summary block — always take the LAST match!
+  const lufsMatches = Array.from(err.matchAll(/I:\s*(-?[0-9.]+)\s*LUFS/g));
+  const lraMatches = Array.from(err.matchAll(/LRA:\s*(-?[0-9.]+)\s*LU/g));
+  const tpMatches = Array.from(err.matchAll(/Peak:\s*(-?[0-9.]+)\s*dBFS/g));
+  const rmsMatches = Array.from(err.matchAll(/RMS level dB:\s*(-?[0-9.]+|inf|-inf)/gi));
+  const pkMatches = Array.from(err.matchAll(/Peak level dB:\s*(-?[0-9.]+|inf|-inf)/gi));
+
+  const parseDb = (v?: string) => (v && v !== 'inf' && v !== '-inf' ? Number(v) : undefined);
+  const integratedLufs = lufsMatches.length ? Number(lufsMatches.at(-1)![1]) : undefined;
+  const loudnessRangeLu = lraMatches.length ? Number(lraMatches.at(-1)![1]) : undefined;
+  const truePeakDb = tpMatches.length ? Number(tpMatches.at(-1)![1]) : undefined;
+  const rmsLevelDb = parseDb(rmsMatches.at(-1)?.[1]);
+  const peakLevelDb = parseDb(pkMatches.at(-1)?.[1]);
+
+  let silentTotal = 0;
+  let silentSegmentCount = 0;
+  for (const m of err.matchAll(/silence_duration:\s*([0-9.]+)/g)) {
+    silentTotal += Number(m[1]);
+    silentSegmentCount += 1;
+  }
+  const silentPercent = durationSec > 0 ? Math.min(100, Math.round((silentTotal / durationSec) * 1000) / 10) : 0;
+  const isClipping = (truePeakDb !== undefined && truePeakDb > -0.2) || (peakLevelDb !== undefined && peakLevelDb > -0.1);
+
+  const recommendations: string[] = [];
+  if (integratedLufs !== undefined && integratedLufs < -18) {
+    recommendations.push(`Audio is quiet (${integratedLufs} LUFS). Enable normalizeAudio: true in edit_video to hit YouTube/TikTok's -14 LUFS target.`);
+  } else if (integratedLufs !== undefined && integratedLufs > -10) {
+    recommendations.push(`Audio is very loud (${integratedLufs} LUFS). Enable normalizeAudio: true to prevent platform loudness penalty.`);
+  }
+  if (isClipping) {
+    recommendations.push(`Peaks hit ${truePeakDb ?? peakLevelDb} dBFS (near clipping). Normalize or lower clip volume.`);
+  }
+  if (silentPercent >= 20) {
+    recommendations.push(`${silentPercent}% of the track is dead air (${silentSegmentCount} pauses). Consider removeSilence: true in edit_video.`);
+  }
+  if (recommendations.length === 0) {
+    recommendations.push('Audio loudness and peaks look healthy for YouTube and TikTok.');
+  }
+
+  return {
+    filePath: resolved,
+    durationSec,
+    codec,
+    sampleRate,
+    channels,
+    integratedLufs,
+    loudnessRangeLu,
+    truePeakDb,
+    rmsLevelDb,
+    peakLevelDb,
+    isClipping,
+    silentSegmentCount,
+    silentPercent,
+    recommendations,
+  };
+}

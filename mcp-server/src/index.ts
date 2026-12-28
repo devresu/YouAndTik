@@ -4,6 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import {
+  analyzeAudioQuality,
   extractAudioFromVideo,
   generateProceduralAudio,
   generateVoiceover,
@@ -448,6 +449,21 @@ server.tool(
   async ({ videoPath, format, outputPath }) => {
     try {
       return okJson(await extractAudioFromVideo(videoPath, format, outputPath));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'analyze_audio',
+  'Analyze loudness (LUFS, loudness range, true peak dBFS), clipping, RMS level, codec/sample rate, silence percentage, and actionable YouTube/TikTok recommendations on any uploaded video or audio file.',
+  {
+    filePath: z.string().describe('Absolute path to the video or audio file'),
+  },
+  async ({ filePath }) => {
+    try {
+      return okJson(await analyzeAudioQuality(filePath));
     } catch (err) {
       return errJson(err);
     }
@@ -1033,7 +1049,7 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.1 (27 tools).');
+  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.1 (28 tools).');
 }
 
 main().catch((err) => {

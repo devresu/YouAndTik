@@ -5,7 +5,7 @@ description: Record screen/webcam/mic, analyze music beats, generate neural voic
 
 # YouAndTik Studio Workflow
 
-Use the `youandtik` MCP server tools (27 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
+Use the `youandtik` MCP server tools (28 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
 
 ## Recommended End-to-End Pipeline
 
@@ -14,7 +14,7 @@ Use the `youandtik` MCP server tools (27 tools) to handle real video production 
    - Call `list_connected_accounts` before attempting any upload. If none are connected, ask the user to open the YouAndTik desktop app → **Management**, click **YouTube** or **TikTok**, and sign in with their browser account (no API keys required).
 
 2. **Acquire source footage**
-   - **User provides a recording:** call `inspect_video` and `detect_silence` to inspect resolution, fps, duration, codecs, and dead air.
+   - **User provides a recording:** call `inspect_video`, `analyze_audio` (LUFS loudness, true peak, clipping, silence %, recommendations), and `detect_silence` to inspect resolution, fps, duration, codecs, audio health, and dead air.
    - **Record live:** call `list_capture_devices` (returns webcams, mics, virtual audio cables, and desktop resolution), then `record_media` (`screen`, `screen_with_audio`, `screen_webcam_pip`, `camera`, or `audio_only`). Pass `durationSec` to auto-stop, or use `action="start"` then `action="stop"`.
 
 3. **Create audio & timed narration**

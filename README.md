@@ -4,7 +4,7 @@ Turn **Claude Code**, **Claude Desktop**, and **Google Antigravity** into a comp
 
 Ships as:
 - **Universal AI Skill & Plugin** (compatible with **Claude Code** via `.claude-plugin/` + `skills/youandtik/SKILL.md` and **Google Antigravity** via `plugin.json` + `skills/youandtik/SKILL.md`).
-- **27-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
+- **28-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
 - **Monochrome Tauri v2 Desktop App** with **2 clean tabs**: **Console** (live SSE tool log, self-test, copyable agent configs) and **Management** (click **YouTube** or **TikTok** to sign straight into your account via your default browser — no OAuth API keys required).
 
 ---
@@ -220,13 +220,13 @@ npm run tauri dev
 
 ---
 
-## All 27 MCP Tools
+## All 28 MCP Tools
 
 | Category | Tools |
 | --- | --- |
 | **Accounts & System** | `list_connected_accounts`, `get_account_status`, `check_video_tools`, `list_recent_activity` |
 | **Recording & Analysis** | `list_capture_devices`, `record_media`, `detect_silence`, `extract_frames` |
-| **Audio & Voice Studio** | `list_voices`, `generate_voiceover`, `generate_audio`, `mix_audio_tracks`, `extract_audio`, `analyze_audio_beats` |
+| **Audio & Voice Studio** | `list_voices`, `generate_voiceover`, `generate_audio`, `mix_audio_tracks`, `extract_audio`, `analyze_audio`, `analyze_audio_beats` |
 | **VFX, Shaders & Thumbnails** | `create_vfx_animation`, `generate_captions_file`, `export_subtitles`, `generate_chapters`, `create_thumbnail` |
 | **Editing & Inspection** | `edit_video`, `create_split_screen`, `create_video`, `inspect_video` |
 | **Publishing** | `upload_youtube_video`, `query_tiktok_creator_info`, `upload_tiktok_video`, `check_tiktok_publish_status` |

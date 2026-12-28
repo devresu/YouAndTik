@@ -65,42 +65,63 @@ function parseExecutableFromCommand(cmd: string): string | null {
 
 function detectWindowsDefaultBrowser(): BrowserBinaryInfo | null {
   if (process.platform !== 'win32') return null;
-  try {
-    const choiceOut = execFileSync(
-      'reg',
-      [
-        'query',
-        'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice',
-        '/v',
-        'ProgId',
-      ],
-      { encoding: 'utf8', windowsHide: true, timeout: 4000 }
-    );
-    const progMatch = choiceOut.match(/ProgId\s+REG_SZ\s+(.+)/i);
-    const progId = progMatch?.[1]?.trim();
-    if (!progId) return null;
+  const regBin = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+  const regExe = fs.existsSync(regBin) ? regBin : 'reg';
 
-    const cmdOut = execFileSync(
-      'reg',
-      ['query', `HKEY_CLASSES_ROOT\\${progId}\\shell\\open\\command`, '/ve'],
-      { encoding: 'utf8', windowsHide: true, timeout: 4000 }
-    );
-    const cmdMatch = cmdOut.match(/REG_SZ\s+(.+)/i);
-    const rawCmd = cmdMatch?.[1]?.trim();
-    if (!rawCmd) return null;
+  const choiceKeys = [
+    // Windows 11 24H2/25H2+
+    'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoiceLatest\\ProgId',
+    'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice',
+    'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoiceLatest\\ProgId',
+    'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice',
+  ];
 
-    const exePath = parseExecutableFromCommand(rawCmd);
-    if (!exePath || !fs.existsSync(exePath)) return null;
-    if (isNonChromiumBrowser(exePath, progId)) return null;
+  for (const key of choiceKeys) {
+    try {
+      const choiceOut = execFileSync(regExe, ['query', key, '/v', 'ProgId'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 4000,
+      });
+      const progMatch = choiceOut.match(/ProgId\s+REG_SZ\s+(.+)/i);
+      const progId = progMatch?.[1]?.trim();
+      if (!progId) continue;
 
-    return {
-      name: friendlyBrowserName(exePath, progId),
-      path: exePath,
-      isDefault: true,
-    };
-  } catch {
-    return null;
+      const commandKeys = [
+        `HKCU\\Software\\Classes\\${progId}\\shell\\open\\command`,
+        `HKEY_CLASSES_ROOT\\${progId}\\shell\\open\\command`,
+        `HKLM\\SOFTWARE\\Classes\\${progId}\\shell\\open\\command`,
+      ];
+
+      for (const cmdKey of commandKeys) {
+        try {
+          const cmdOut = execFileSync(regExe, ['query', cmdKey, '/ve'], {
+            encoding: 'utf8',
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 4000,
+          });
+          const cmdMatch = cmdOut.match(/REG_SZ\s+(.+)/i);
+          const rawCmd = cmdMatch?.[1]?.trim();
+          if (!rawCmd) continue;
+          const exePath = parseExecutableFromCommand(rawCmd);
+          if (!exePath || !fs.existsSync(exePath)) continue;
+          if (isNonChromiumBrowser(exePath, progId)) continue;
+          return {
+            name: friendlyBrowserName(exePath, progId),
+            path: exePath,
+            isDefault: true,
+          };
+        } catch {
+          // try next command hive
+        }
+      }
+    } catch {
+      // try next UserChoice key
+    }
   }
+  return null;
 }
 
 export function detectChromiumBrowser(): BrowserBinaryInfo | null {

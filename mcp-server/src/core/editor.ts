@@ -361,6 +361,17 @@ function encodeArgsForQuality(quality: EditVideoInput['quality']): string[] {
   }
 }
 
+function pushMediaInput(args: string[], filePath: string, preFlags: string[] = []): void {
+  const isWebm = path.extname(filePath).toLowerCase() === '.webm';
+  args.push(...preFlags);
+  // CRITICAL: FFmpeg's native vp9 decoder drops the yuva420p alpha plane!
+  // Force libvpx-vp9 before -i so transparent WebM overlays keep full alpha.
+  if (isWebm) {
+    args.push('-c:v', 'libvpx-vp9');
+  }
+  args.push('-i', filePath);
+}
+
 export async function editVideo(input: EditVideoInput): Promise<{
   outputPath: string;
   inspection: VideoInspection;
@@ -481,8 +492,9 @@ export async function editVideo(input: EditVideoInput): Promise<{
           clipDur = rawLen / speed;
           useVideoAudio = meta.hasAudio && !clip.mute;
 
-          if (trimStart > 0) args.push('-ss', String(trimStart));
-          args.push('-i', src);
+          const preFlags: string[] = [];
+          if (trimStart > 0) preFlags.push('-ss', String(trimStart));
+          pushMediaInput(args, src, preFlags);
           if (clip.endSec !== undefined && trimEnd > trimStart) {
             args.push('-t', String(rawLen));
           }
@@ -674,13 +686,14 @@ export async function editVideo(input: EditVideoInput): Promise<{
       const p = path.resolve(ov.path);
       if (!fs.existsSync(p)) throw new Error(`Overlay not found: ${p}`);
       const isImage = IMAGE_EXTS.has(path.extname(p).toLowerCase());
+      const preFlags: string[] = [];
       // Static PNG/JPG/WebP overlays MUST be looped or they disappear after 1 frame.
       if (isImage) {
-        finalArgs.push('-loop', '1', '-t', String(totalDur));
+        preFlags.push('-loop', '1', '-t', String(totalDur));
       } else if (ov.loop) {
-        finalArgs.push('-stream_loop', '-1');
+        preFlags.push('-stream_loop', '-1');
       }
-      finalArgs.push('-i', p);
+      pushMediaInput(finalArgs, p, preFlags);
       overlayInputs.push({ idx: nextInputIdx++, ov, isImage });
     }
 
