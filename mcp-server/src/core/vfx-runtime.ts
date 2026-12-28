@@ -304,7 +304,272 @@ export const YTVFX_RUNTIME_JS = `
     };
   }
 
-  window.YTVFX = { clamp, lerp, invLerp, ease, spring, kf, rng, noise2D, fbm, hexToRgba, lerpColor, project3D, lightningBolt, lensFlare, glowText, kineticText, createEmitter };
+  function godRays(ctx, cx, cy, count = 16, radius = 900, color = '#00F5FF', t = 0, alpha = 0.22) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < count; i++) {
+      const baseAng = (i / count) * Math.PI * 2 + t * 0.14;
+      const spread = (Math.PI / count) * (0.28 + 0.22 * Math.sin(t * 1.9 + i * 2.1));
+      const len = radius * (0.65 + 0.35 * Math.sin(t * 1.3 + i * 1.7));
+      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, len);
+      g.addColorStop(0, hexToRgba(color, alpha * (0.65 + 0.35 * Math.sin(t * 2.5 + i))));
+      g.addColorStop(0.55, hexToRgba(color, alpha * 0.2));
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, len, baseAng - spread, baseAng + spread);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function energyField(ctx, cx, cy, radius = 260, t = 0, color = '#00F5FF', audio = null) {
+    const bass = audio && audio.bass ? audio.bass : 0;
+    const pulse = 1 + bass * 0.18 + Math.sin(t * 3.5) * 0.04;
+    const r = radius * pulse;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let layer = 0; layer < 3; layer++) {
+      const lr = r * (0.85 + layer * 0.16);
+      ctx.beginPath();
+      const segs = 96;
+      for (let i = 0; i <= segs; i++) {
+        const ang = (i / segs) * Math.PI * 2;
+        const w =
+          Math.sin(ang * (5 + layer * 2) + t * (2.6 - layer * 0.6)) * (8 + bass * 20) +
+          Math.cos(ang * (9 - layer) - t * (3.8 + layer * 0.4)) * (5 + bass * 10);
+        const px = cx + Math.cos(ang) * (lr + w);
+        const py = cy + Math.sin(ang) * (lr + w);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = layer === 0 ? '#FFFFFF' : hexToRgba(color, 0.72 - layer * 0.2);
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 24 - layer * 5;
+      ctx.lineWidth = layer === 0 ? 3 : 5 - layer;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawSpherePoints3D(ctx, cx, cy, radius = 200, count = 90, rx = 0, ry = 0, rz = 0, color = '#00F5FF', t = 0, audio = null) {
+    const bass = audio && audio.bass ? audio.bass : 0;
+    const scaleR = radius * (1 + bass * 0.12);
+    const phi = Math.PI * (3 - Math.sqrt(5));
+    const pts = [];
+    for (let i = 0; i < count; i++) {
+      const y = 1 - (i / Math.max(1, count - 1)) * 2;
+      const rad = Math.sqrt(Math.max(0, 1 - y * y));
+      const theta = phi * i;
+      const x = Math.cos(theta) * rad * scaleR;
+      const z = Math.sin(theta) * rad * scaleR;
+      pts.push(project3D(x, y * scaleR, z, rx, ry + t * 0.85, rz, 780, cx, cy));
+    }
+    // Neural connection edges between nearby projected points
+    ctx.save();
+    ctx.lineWidth = 1.25;
+    const maxDist = scaleR * 0.56;
+    for (let i = 0; i < pts.length; i++) {
+      for (let j = i + 1; j < pts.length; j++) {
+        const dx = pts[i].x - pts[j].x, dy = pts[i].y - pts[j].y;
+        const d = Math.hypot(dx, dy);
+        if (d < maxDist) {
+          const depthA = clamp((pts[i].scale + pts[j].scale - 1.2) * 0.85, 0.08, 0.55);
+          ctx.strokeStyle = hexToRgba(color, (1 - d / maxDist) * depthA);
+          ctx.beginPath();
+          ctx.moveTo(pts[i].x, pts[i].y);
+          ctx.lineTo(pts[j].x, pts[j].y);
+          ctx.stroke();
+        }
+      }
+    }
+    pts.sort((a, b) => a.z - b.z);
+    for (const p of pts) {
+      const sz = Math.max(1.8, 4.4 * p.scale + bass * 2.5);
+      const a = clamp(p.scale * 0.9, 0.25, 1);
+      ctx.fillStyle = hexToRgba(p.z < 0 ? '#FFFFFF' : color, a);
+      ctx.shadowColor = color;
+      ctx.shadowBlur = p.z < 0 ? 14 : 6;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, sz, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    return pts;
+  }
+
+  function drawOrbitalRings3D(ctx, cx, cy, radius = 260, count = 3, t = 0, color = '#00F5FF', accent = '#FFE500') {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let r = 0; r < count; r++) {
+      const rr = radius * (0.9 + r * 0.14);
+      const rx = 0.9 + r * 0.55 + Math.sin(t * 0.7 + r) * 0.25;
+      const ry = t * (0.9 + r * 0.35) * (r % 2 === 0 ? 1 : -1);
+      const segs = 72;
+      ctx.beginPath();
+      for (let i = 0; i <= segs; i++) {
+        const ang = (i / segs) * Math.PI * 2;
+        const p = project3D(Math.cos(ang) * rr, Math.sin(ang) * rr, 0, rx, ry, r * 0.6, 800, cx, cy);
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = hexToRgba(r % 2 === 0 ? color : accent, 0.65 - r * 0.1);
+      ctx.shadowColor = r % 2 === 0 ? color : accent;
+      ctx.shadowBlur = 18;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      // Orbiting photon bead
+      const bAng = t * (2.8 - r * 0.5) + r * 2.1;
+      const bp = project3D(Math.cos(bAng) * rr, Math.sin(bAng) * rr, 0, rx, ry, r * 0.6, 800, cx, cy);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.shadowBlur = 24;
+      ctx.beginPath();
+      ctx.arc(bp.x, bp.y, 7 * bp.scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawCube3D(ctx, cx, cy, size = 160, rx = 0, ry = 0, rz = 0, color = '#00F5FF', lineWidth = 3) {
+    const h = size / 2;
+    const verts = [[-h,-h,-h],[h,-h,-h],[h,h,-h],[-h,h,-h],[-h,-h,h],[h,-h,h],[h,h,h],[-h,h,h]]
+      .map(([x,y,z]) => project3D(x, y, z, rx, ry, rz, 750, cx, cy));
+    const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 18;
+    ctx.lineWidth = lineWidth;
+    for (const [a, b] of edges) {
+      ctx.beginPath();
+      ctx.moveTo(verts[a].x, verts[a].y);
+      ctx.lineTo(verts[b].x, verts[b].y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function hudReticle(ctx, cx, cy, radius = 180, t = 0, label = '', color = '#00F5FF') {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.strokeStyle = hexToRgba(color, 0.85);
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 16;
+    // Outer spinning segmented arcs
+    ctx.save();
+    ctx.rotate(t * 0.9);
+    ctx.lineWidth = 3.5;
+    for (let i = 0; i < 4; i++) {
+      ctx.beginPath();
+      ctx.arc(0, 0, radius, i * Math.PI / 2 + 0.16, i * Math.PI / 2 + 1.15);
+      ctx.stroke();
+    }
+    ctx.restore();
+    // Inner counter-spinning dashed ticks
+    ctx.save();
+    ctx.rotate(-t * 1.3);
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2;
+      const r0 = radius * (i % 6 === 0 ? 0.78 : 0.84);
+      const r1 = radius * 0.91;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
+      ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1);
+      ctx.stroke();
+    }
+    ctx.restore();
+    // Corner brackets
+    ctx.lineWidth = 2.5;
+    const b = radius * 1.18, s = 26;
+    for (const [sx, sy] of [[-1,-1],[1,-1],[1,1],[-1,1]]) {
+      ctx.beginPath();
+      ctx.moveTo(sx * (b - s), sy * b);
+      ctx.lineTo(sx * b, sy * b);
+      ctx.lineTo(sx * b, sy * (b - s));
+      ctx.stroke();
+    }
+    if (label) {
+      ctx.shadowBlur = 12;
+      ctx.font = '800 22px monospace';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'center';
+      ctx.fillText(label, 0, radius * 1.34);
+    }
+    ctx.restore();
+  }
+
+  function morphBlob(ctx, cx, cy, radius = 190, t = 0, color = '#00F5FF', audio = null) {
+    const bass = audio && audio.bass ? audio.bass : 0;
+    const segs = 72;
+    ctx.save();
+    const g = ctx.createRadialGradient(cx - radius * 0.25, cy - radius * 0.25, radius * 0.1, cx, cy, radius * 1.3);
+    g.addColorStop(0, '#FFFFFF');
+    g.addColorStop(0.38, hexToRgba(color, 0.88));
+    g.addColorStop(1, hexToRgba(color, 0.08));
+    ctx.fillStyle = g;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 38;
+    ctx.beginPath();
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const n = fbm(Math.cos(a) * 1.4 + t * 0.65, Math.sin(a) * 1.4 + t * 0.55, 3);
+      const r = radius * (0.76 + n * 0.42 + bass * 0.18);
+      const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function animatedCounter(ctx, targetVal, t, startSec = 0, durSec = 1.0, x = 0, y = 0, opts = {}) {
+    const p = ease.outExpo(invLerp(startSec, startSec + Math.max(0.05, durSec), t));
+    const cur = targetVal * p;
+    const decimals = opts.decimals ?? 0;
+    const formatted = (opts.prefix || '') + cur.toFixed(decimals) + (opts.suffix || '');
+    glowText(ctx, formatted, x, y, {
+      size: opts.size || 96,
+      color: opts.color || '#FFFFFF',
+      glowColor: opts.glowColor || '#00F5FF',
+      blur: opts.blur ?? 26,
+      strokeWidth: opts.strokeWidth ?? 6,
+      font: opts.font || 'Impact, "Segoe UI Black", sans-serif',
+    });
+  }
+
+  function glitchSlice(ctx, sourceCanvas, t, intensity = 1) {
+    const W = sourceCanvas.width, H = sourceCanvas.height;
+    const r = rng(404 + Math.floor(t * 24) * 37);
+    const slices = Math.round(6 + 10 * intensity);
+    for (let i = 0; i < slices; i++) {
+      const sy = Math.floor(r() * H);
+      const sh = Math.floor(6 + r() * (H * 0.08));
+      const dx = Math.floor((r() - 0.5) * 64 * intensity);
+      ctx.drawImage(sourceCanvas, 0, sy, W, sh, dx, sy, W, sh);
+    }
+  }
+
+  function chromaticSplit(ctx, sourceCanvas, shiftPx = 8) {
+    const W = sourceCanvas.width, H = sourceCanvas.height;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.55;
+    ctx.drawImage(sourceCanvas, -shiftPx, 0, W, H);
+    ctx.drawImage(sourceCanvas, shiftPx, 0, W, H);
+    ctx.restore();
+  }
+
+  window.YTVFX = {
+    clamp, lerp, invLerp, ease, spring, kf, rng, noise2D, fbm,
+    hexToRgba, lerpColor, project3D, lightningBolt, lensFlare, glowText, kineticText, createEmitter,
+    godRays, energyField, drawSpherePoints3D, drawOrbitalRings3D, drawCube3D,
+    hudReticle, morphBlob, animatedCounter, glitchSlice, chromaticSplit,
+  };
 })();
 `;
 

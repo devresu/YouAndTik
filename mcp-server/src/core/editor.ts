@@ -119,7 +119,7 @@ export interface AutoBeatSyncConfig {
 }
 
 export interface TimedVfxEvent {
-  type: 'zoom_punch' | 'camera_shake' | 'rgb_glitch' | 'flash_white' | 'flash_black' | 'blur_soft' | 'glow_bloom' | 'motion_trail';
+  type: 'zoom_punch' | 'camera_shake' | 'rgb_glitch' | 'vhs_retro' | 'flash_white' | 'flash_black' | 'blur_soft' | 'glow_bloom' | 'motion_trail';
   startSec: number;
   endSec: number;
   intensity?: number; // 0.2..2.0
@@ -300,9 +300,20 @@ function buildTimedVfxFilters(events: TimedVfxEvent[], width: number, height: nu
     const k = Math.max(0.2, Math.min(2.0, ev.intensity ?? 1.0));
     switch (ev.type) {
       case 'zoom_punch': {
-        const zBoost = Math.min(0.4, 0.14 * k).toFixed(3);
+        // Smooth bell-curve ease in/out zoom punch instead of a jarring step cut!
+        const zBoost = Math.min(0.4, 0.16 * k).toFixed(3);
+        const span = Math.max(0.05, e - s).toFixed(3);
         filters.push(
-          `zoompan=z='if(between(in_time,${s.toFixed(3)},${e.toFixed(3)}),1+${zBoost},1)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps}`
+          `zoompan=z='if(between(in_time,${s.toFixed(3)},${e.toFixed(3)}),1+${zBoost}*sin(3.14159*(in_time-${s.toFixed(3)})/${span}),1)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps}`
+        );
+        break;
+      }
+      case 'vhs_retro': {
+        const shift = Math.max(2, Math.round(7 * k));
+        filters.push(
+          `rgbashift=rh=-${shift}:bh=${shift}:enable='${en}'`,
+          `noise=alls=${Math.round(16 * k)}:allf=t+u:enable='${en}'`,
+          `eq=contrast=0.95:saturation=0.82:enable='${en}'`
         );
         break;
       }

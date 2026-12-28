@@ -365,6 +365,7 @@ export interface CreateVfxInput {
   shaderTemplate?: 'plasma' | 'aurora_sweep' | 'portal_ring' | 'neon_grid';
   fragmentShader?: string; // Custom GLSL fragment shader (for preset="custom_shader")
   customHtml?: string; // Full HTML with window.__setTime(tSec, frame, totalFrames, audio) — window.YTVFX is auto-injected!
+  motionBlurSamples?: number; // 1..4 sub-frame motion blur blending (After-Effects-style smooth blur)
   createPreviewSheet?: boolean; // Generates 4-frame checkerboard preview PNG so AI can inspect VFX visually
 }
 
@@ -1012,26 +1013,70 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
       throw new Error(`VFX HTML did not register window.__setTime(tSec, frame, totalFrames, audio).${detail}`);
     }
 
+    // Support optional After-Effects-style sub-frame motion blur (1..4 samples blended across 180° shutter)
+    const mbSamples = Math.max(1, Math.min(4, Math.round(input.motionBlurSamples ?? 1)));
+    const renderFrames = totalFrames * mbSamples;
+
     for (let i = 0; i < totalFrames; i++) {
-      const tSec = i / fps;
-      const audioSample = audioFrames ? audioFrames[Math.min(i, audioFrames.length - 1)] : null;
-      await page.evaluate(
-        ({ t, f, total, audio }) => {
-          (window as unknown as { __setTime: (a: number, b: number, c: number, d: unknown) => void }).__setTime(t, f, total, audio);
-        },
-        { t: tSec, f: i, total: totalFrames, audio: audioSample }
-      );
-      if (pageErrors.length > 0) {
-        throw new Error(`VFX script error on frame ${i}: ${pageErrors[0]}`);
+      if (mbSamples === 1) {
+        const tSec = i / fps;
+        const audioSample = audioFrames ? audioFrames[Math.min(i, audioFrames.length - 1)] : null;
+        await page.evaluate(
+          ({ t, f, total, audio }) => {
+            (window as unknown as { __setTime: (a: number, b: number, c: number, d: unknown) => void }).__setTime(t, f, total, audio);
+          },
+          { t: tSec, f: i, total: totalFrames, audio: audioSample }
+        );
+        if (pageErrors.length > 0) {
+          throw new Error(`VFX script error on frame ${i}: ${pageErrors[0]}`);
+        }
+        const framePath = path.join(tmpDir, `frame_${String(i).padStart(5, '0')}.png`);
+        await page.screenshot({ path: framePath, omitBackground: outFmt !== 'mp4' });
+      } else {
+        const audioSample = audioFrames ? audioFrames[Math.min(i, audioFrames.length - 1)] : null;
+        for (let s = 0; s < mbSamples; s++) {
+          const shutterFrac = ((s / mbSamples) - 0.5) * 0.5; // 180-degree shutter centered on frame
+          const tSec = Math.max(0, (i + shutterFrac) / fps);
+          await page.evaluate(
+            ({ t, f, total, audio }) => {
+              (window as unknown as { __setTime: (a: number, b: number, c: number, d: unknown) => void }).__setTime(t, f, total, audio);
+            },
+            { t: tSec, f: i * mbSamples + s, total: renderFrames, audio: audioSample }
+          );
+          if (pageErrors.length > 0) {
+            throw new Error(`VFX script error on frame ${i}: ${pageErrors[0]}`);
+          }
+          const subPath = path.join(tmpDir, `sub_${String(i).padStart(5, '0')}_${s}.png`);
+          await page.screenshot({ path: subPath, omitBackground: outFmt !== 'mp4' });
+        }
       }
-      const framePath = path.join(tmpDir, `frame_${String(i).padStart(5, '0')}.png`);
-      await page.screenshot({ path: framePath, omitBackground: outFmt !== 'mp4' });
     }
   } finally {
     await browser.close();
   }
 
   try {
+    const mbSamples = Math.max(1, Math.min(4, Math.round(input.motionBlurSamples ?? 1)));
+    if (mbSamples > 1) {
+      // Blend sub-frames into silky motion-blurred output frames using FFmpeg tmix
+      for (let i = 0; i < totalFrames; i++) {
+        const subInputs: string[] = [];
+        for (let s = 0; s < mbSamples; s++) {
+          subInputs.push('-i', path.join(tmpDir, `sub_${String(i).padStart(5, '0')}_${s}.png`));
+        }
+        const outFrame = path.join(tmpDir, `frame_${String(i).padStart(5, '0')}.png`);
+        const weights = Array.from({ length: mbSamples }, () => '1').join(' ');
+        const fcMix =
+          Array.from({ length: mbSamples }, (_, s) => `[${s}:v]format=rgba[s${s}]`).join(';') +
+          `;${Array.from({ length: mbSamples }, (_, s) => `[s${s}]`).join('')}concat=n=${mbSamples}:v=1:a=0,tmix=frames=${mbSamples}:weights='${weights}',select='eq(n\\,${mbSamples - 1})'[out]`;
+        const mr = await runCommand(ffmpeg, ['-y', ...subInputs, '-filter_complex', fcMix, '-map', '[out]', '-frames:v', '1', outFrame], 20_000);
+        if (mr.code !== 0) {
+          // Graceful fallback to sharp center sub-frame
+          fs.copyFileSync(path.join(tmpDir, `sub_${String(i).padStart(5, '0')}_${Math.floor(mbSamples / 2)}.png`), outFrame);
+        }
+      }
+    }
+
     const pattern = path.join(tmpDir, 'frame_%05d.png');
     const args = ['-y', '-framerate', String(fps), '-i', pattern];
     if (outFmt === 'mov_alpha') {
@@ -1046,7 +1091,19 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
         outputPath
       );
     } else {
-      args.push('-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-crf', '22', '-b:v', '0', '-auto-alt-ref', '0', outputPath);
+      // Multi-threaded fast VP9 alpha encoding (~3-4x faster while preserving crisp yuva420p alpha!)
+      args.push(
+        '-c:v', 'libvpx-vp9',
+        '-pix_fmt', 'yuva420p',
+        '-deadline', 'good',
+        '-cpu-used', '4',
+        '-row-mt', '1',
+        '-threads', '0',
+        '-crf', '22',
+        '-b:v', '0',
+        '-auto-alt-ref', '0',
+        outputPath
+      );
     }
 
     const res = await runCommand(ffmpeg, args, 180_000);

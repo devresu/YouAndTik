@@ -522,7 +522,8 @@ server.tool(
     customHtml: z
       .string()
       .optional()
-      .describe('Full HTML document with CSS/SVG/Canvas defining window.__setTime = (tSec, frame, totalFrames, audio) => { ... }. window.YTVFX runtime is auto-injected!'),
+      .describe('Full HTML document with CSS/SVG/Canvas defining window.__setTime = (tSec, frame, totalFrames, audio) => { ... }. window.YTVFX v2.2 runtime is auto-injected (easings, springs, keyframes, noise/fbm, godRays, energyField, drawSpherePoints3D, drawOrbitalRings3D, drawCube3D, hudReticle, morphBlob, animatedCounter, glitchSlice, chromaticSplit, lightningBolt, lensFlare, glowText, kineticText, createEmitter)!'),
+    motionBlurSamples: z.number().int().min(1).max(4).default(1).describe('Optional After-Effects-style sub-frame motion blur blending (1=off, 2-4=silky blur)'),
     createPreviewSheet: z.boolean().default(true).describe('Also save a 4-frame dark checkerboard preview PNG'),
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
@@ -820,6 +821,7 @@ server.tool(
             'zoom_punch',
             'camera_shake',
             'rgb_glitch',
+            'vhs_retro',
             'flash_white',
             'flash_black',
             'blur_soft',
