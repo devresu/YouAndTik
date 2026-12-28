@@ -188,3 +188,21 @@ export interface UpdateDownloadState {
   error?: string;
   shouldQuitApp: boolean;
 }
+
+export interface DependencyCheck {
+  id: 'ffmpeg' | 'ffprobe' | 'three' | 'sfx_engine' | 'node' | 'chromium' | 'python' | 'edge_tts' | 'vb_cable';
+  label: string;
+  category: string;
+  ok: boolean;
+  required: boolean;
+  bundled: boolean;
+  autoInstallable: boolean;
+  detail: string;
+}
+
+export interface DependenciesReport {
+  allRequiredOk: boolean;
+  missingAutoInstallable: string[];
+  items: DependencyCheck[];
+  installScriptPath?: string;
+}

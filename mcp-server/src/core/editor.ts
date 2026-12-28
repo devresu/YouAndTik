@@ -855,9 +855,13 @@ export async function editVideo(input: EditVideoInput): Promise<{
         const bm = ov.blendMode === 'add' ? 'addition' : ov.blendMode;
         const ovScaled = `ovs${i}`;
         const baseRgb = `vb${i}`;
-        fcParts.push(`[${vLabel}]format=rgba[${baseRgb}]`);
-        fcParts.push(`[${ovPrep}]scale=${width}:${height},format=rgba[${ovScaled}]`);
-        fcParts.push(`[${baseRgb}][${ovScaled}]blend=all_mode=${bm}:all_opacity=${ov.opacity ?? 1}:shortest=0${enableClause}[${nextLabel}]`);
+        // Use planar RGB (gbrap) instead of rgba so FFmpeg never auto-converts to YUV (which shifts screen/add blends purple!)
+        // and leave the base alpha plane untouched (c3_expr=A) so transparent overlay pixels don't corrupt alpha.
+        fcParts.push(`[${vLabel}]format=gbrap[${baseRgb}]`);
+        fcParts.push(`[${ovPrep}]scale=${width}:${height},format=gbrap[${ovScaled}]`);
+        fcParts.push(
+          `[${baseRgb}][${ovScaled}]blend=c0_mode=${bm}:c1_mode=${bm}:c2_mode=${bm}:c3_expr=A:all_opacity=${ov.opacity ?? 1}:shortest=0${enableClause}[${nextLabel}]`
+        );
       } else {
         fcParts.push(`[${vLabel}][${ovPrep}]overlay=x='${x}':y='${y}':eof_action=pass${enableClause}[${nextLabel}]`);
       }

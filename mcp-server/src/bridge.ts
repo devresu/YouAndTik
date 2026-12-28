@@ -45,6 +45,7 @@ import {
   getUpdateDownloadState,
   startUpdateInstall,
 } from './core/updater.js';
+import { checkAllDependencies, installMissingDependencies } from './core/deps.js';
 import { resolvePython, runCommand } from './core/media-bin.js';
 import { checkVideoTools, type VideoToolsStatus } from './core/video.js';
 import type { ActivityEvent, AppSettings, Platform } from './core/types.js';
@@ -490,6 +491,16 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/update/install' && req.method === 'POST') {
       const state = await startUpdateInstall();
       sendJson(res, 200, state);
+      return;
+    }
+
+    if (pathname === '/api/deps/status' && req.method === 'GET') {
+      sendJson(res, 200, await checkAllDependencies());
+      return;
+    }
+
+    if (pathname === '/api/deps/install' && req.method === 'POST') {
+      sendJson(res, 200, await installMissingDependencies());
       return;
     }
 

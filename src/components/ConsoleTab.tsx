@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
+  Download,
   Pause,
   Play,
   RefreshCw,
@@ -9,7 +10,7 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
-import type { ActivityEvent, BridgeStatus, EventSource, McpSelfTestResult } from '../types';
+import type { ActivityEvent, BridgeStatus, DependenciesReport, EventSource, McpSelfTestResult } from '../types';
 import { bridgeApi } from '../lib/bridge';
 
 interface ConsoleTabProps {
@@ -50,7 +51,33 @@ export function ConsoleTab({
   const [selfTesting, setSelfTesting] = useState(false);
   const [selfTestResult, setSelfTestResult] = useState<McpSelfTestResult | null>(null);
   const [showToolsList, setShowToolsList] = useState(false);
+  const [deps, setDeps] = useState<DependenciesReport | null>(null);
+  const [installingDeps, setInstallingDeps] = useState(false);
+  const [showDeps, setShowDeps] = useState(false);
   const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!status?.bridgeOnline) return;
+    bridgeApi
+      .getDependencies()
+      .then((report) => {
+        setDeps(report);
+        if (!report.allRequiredOk) setShowDeps(true);
+      })
+      .catch(() => {});
+  }, [status?.bridgeOnline]);
+
+  async function handleInstallDeps() {
+    setInstallingDeps(true);
+    try {
+      const res = await bridgeApi.installDependencies();
+      setDeps(res.status);
+    } catch {
+      // Errors also stream directly into the live Console tab
+    } finally {
+      setInstallingDeps(false);
+    }
+  }
 
   const filteredEvents = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -140,14 +167,14 @@ export function ConsoleTab({
           <div className="mt-3 flex items-baseline justify-between gap-3">
             <div>
               <div className="text-2xl font-semibold tracking-tight text-white">
-                {selfTestResult?.ok ? `${selfTestResult.tools.length} tools` : '32 tools'}
+                {selfTestResult?.ok ? `${selfTestResult.tools.length} tools` : '33 tools'}
               </div>
               <div className="mt-0.5 text-xs text-zinc-500">
                 {selfTestResult
                   ? selfTestResult.ok
                     ? 'Handshake verified'
                     : 'Self-test failed'
-                  : 'Record, Audio, Shaders, VFX & Post'}
+                  : 'Record, Audio, 3D, VFX & Post'}
               </div>
             </div>
             <button
@@ -222,9 +249,81 @@ export function ConsoleTab({
             <span className="rounded border border-ink-700 bg-ink-950 px-1.5 py-0.5 text-zinc-300">
               VFX {status?.detectedBrowser ? status.detectedBrowser.name : 'Off'}
             </span>
+            <span className="rounded border border-ink-700 bg-ink-950 px-1.5 py-0.5 text-zinc-300">
+              3D {deps?.items.find((i) => i.id === 'three')?.ok ? 'OK' : 'Off'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowDeps((v) => !v)}
+              className="rounded border border-ink-700 bg-ink-950 px-1.5 py-0.5 text-zinc-400 transition hover:border-zinc-500 hover:text-white"
+            >
+              {showDeps ? 'Hide deps' : 'Deps'}
+            </button>
           </div>
         </div>
       </div>
+
+      {/* Collapsible Studio Dependencies Panel (SFX, VFX, 3D, Voice, Browser) */}
+      {showDeps && deps && (
+        <section className="rounded-2xl border border-ink-700 bg-ink-900/70 p-5 animate-panel-in">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-medium text-white">Studio Dependencies</h2>
+              <p className="mt-0.5 text-xs text-zinc-500">
+                Bundled engines work offline immediately; click Install missing for optional neural voices or browser fallback.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => bridgeApi.getDependencies().then(setDeps).catch(() => {})}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-950 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-500 hover:text-white"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Recheck
+              </button>
+              {deps.missingAutoInstallable.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleInstallDeps}
+                  disabled={installingDeps}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-black transition hover:bg-zinc-200 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {installingDeps ? 'Installing...' : 'Install missing'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-2 md:grid-cols-3">
+            {deps.items.map((item) => (
+              <div
+                key={item.id}
+                className="rounded-xl border border-ink-800 bg-ink-950 px-3.5 py-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-xs font-medium text-zinc-100">{item.label}</span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
+                      item.ok
+                        ? 'border border-zinc-600 text-zinc-200'
+                        : item.required
+                        ? 'bg-white font-semibold text-black'
+                        : 'border border-ink-700 text-zinc-500'
+                    }`}
+                  >
+                    {item.ok ? (item.bundled ? 'bundled' : 'ready') : item.required ? 'missing' : 'optional'}
+                  </span>
+                </div>
+                <div className="mt-1 truncate font-mono text-[10.5px] text-zinc-500" title={item.detail}>
+                  {item.detail}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Live MCP Console */}
       <section className="overflow-hidden rounded-2xl border border-ink-700 bg-ink-900/70">

@@ -71,12 +71,41 @@ fn resolve_bridge_script() -> Option<PathBuf> {
     candidates.into_iter().map(clean_path).find(|p| p.is_file())
 }
 
+fn resolve_node_binary() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("node").join("node.exe"));
+            candidates.push(dir.join("resources").join("node").join("node.exe"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("nodejs").join("node.exe"));
+        }
+        if let Ok(pfx86) = std::env::var("ProgramFiles(x86)") {
+            candidates.push(PathBuf::from(pfx86).join("nodejs").join("node.exe"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(local).join("Programs").join("nodejs").join("node.exe"));
+        }
+    }
+    for c in candidates {
+        if c.is_file() {
+            return c;
+        }
+    }
+    PathBuf::from("node")
+}
+
 fn spawn_bridge(port: u16, token: &str) -> Result<Child, String> {
     let script = resolve_bridge_script().ok_or_else(|| {
         "Could not locate mcp-server/dist/bridge.js. Reinstall YouAndTik or run `npm run mcp:build`.".to_string()
     })?;
 
-    let mut cmd = Command::new("node");
+    let node_bin = resolve_node_binary();
+    let mut cmd = Command::new(&node_bin);
     cmd.arg(&script)
         .env("YOUANDTIK_BRIDGE_PORT", port.to_string())
         .env("YOUANDTIK_BRIDGE_TOKEN", token)
@@ -92,7 +121,7 @@ fn spawn_bridge(port: u16, token: &str) -> Result<Child, String> {
     }
 
     cmd.spawn()
-        .map_err(|e| format!("Failed to start Node bridge ({}): {}", script.display(), e))
+        .map_err(|e| format!("Failed to start Node bridge ({}). Install Node.js 20+ from https://nodejs.org or run install-deps.ps1. Error: {}", node_bin.display(), e))
 }
 
 #[tauri::command]

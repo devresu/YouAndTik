@@ -111,7 +111,7 @@ export async function resolvePython(): Promise<string | null> {
   return null;
 }
 
-export function getStudioSubdir(subdir: 'audio' | 'vfx' | 'recordings' | 'edits' | 'thumbnails' | 'frames'): string {
+export function getStudioSubdir(subdir: 'audio' | 'vfx' | 'recordings' | 'edits' | 'thumbnails' | 'frames' | 'models'): string {
   const base = getSettings().outputDirectory;
   const dir = path.join(base, subdir);
   fs.mkdirSync(dir, { recursive: true });

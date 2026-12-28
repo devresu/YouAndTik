@@ -30,6 +30,7 @@ import {
   listCustomEffects,
   renderCustomEffect,
 } from './core/fx-library.js';
+import { create3DModel } from './core/model3d.js';
 import { getStudioSubdir, safeFileName } from './core/media-bin.js';
 import { testAccountConnection } from './core/oauth.js';
 import {
@@ -128,7 +129,7 @@ const captionOptionsSchema = z.object({
 
 const server = new McpServer({
   name: 'youandtik',
-  version: '2.3.0',
+  version: '2.4.0',
 });
 
 /* ---------------- 1. Accounts & System ---------------- */
@@ -760,6 +761,223 @@ server.tool(
   }
 );
 
+const materialConfigSchema = z.object({
+  preset: z
+    .enum([
+      'brushed_steel',
+      'polished_chrome',
+      'matte_obsidian',
+      'anodized_aluminum',
+      'titanium',
+      'gold',
+      'copper',
+      'rose_gold',
+      'glossy_plastic',
+      'matte_plastic',
+      'soft_touch_silicone',
+      'clear_glass',
+      'frosted_glass',
+      'tinted_glass',
+      'water_liquid',
+      'ice_crystal',
+      'carbon_fiber',
+      'matte_rubber',
+      'leather',
+      'wood_oak',
+      'concrete',
+      'marble',
+      'ceramic',
+      'velvet_fabric',
+      'holographic',
+      'emissive_neon',
+    ])
+    .optional(),
+  color: z.string().optional(),
+  secondaryColor: z.string().optional(),
+  accentColor: z.string().optional(),
+  emissive: z.string().optional(),
+  emissiveIntensity: z.number().min(0).max(10).optional(),
+  metalness: z.number().min(0).max(1).optional(),
+  roughness: z.number().min(0).max(1).optional(),
+  clearcoat: z.number().min(0).max(1).optional(),
+  clearcoatRoughness: z.number().min(0).max(1).optional(),
+  transmission: z.number().min(0).max(1).optional(),
+  ior: z.number().min(1).max(2.5).optional(),
+  thickness: z.number().min(0).max(5).optional(),
+  opacity: z.number().min(0).max(1).optional(),
+  bumpScale: z.number().min(0).max(0.5).optional(),
+  envMapIntensity: z.number().min(0).max(5).optional(),
+  iridescence: z.number().min(0).max(1).optional(),
+  wireframe: z.boolean().optional(),
+  textureEffect: z
+    .enum([
+      'none',
+      'brushed_linear',
+      'carbon_weave',
+      'hex_grid',
+      'knurled_metal',
+      'scratched_wear',
+      'condensation_droplets',
+      'frost_ice',
+      'rust_patina',
+      'marble_veins',
+      'wood_grain',
+      'noise_grain',
+      'striped_bands',
+      'gradient_fade',
+      'grid_cyber',
+      'hammered_metal',
+      'dot_matrix',
+      'glowing_circuits',
+    ])
+    .optional(),
+  textureEffects: z
+    .array(
+      z.enum([
+        'none',
+        'brushed_linear',
+        'carbon_weave',
+        'hex_grid',
+        'knurled_metal',
+        'scratched_wear',
+        'condensation_droplets',
+        'frost_ice',
+        'rust_patina',
+        'marble_veins',
+        'wood_grain',
+        'noise_grain',
+        'striped_bands',
+        'gradient_fade',
+        'grid_cyber',
+        'hammered_metal',
+        'dot_matrix',
+        'glowing_circuits',
+      ])
+    )
+    .optional()
+    .describe('Stack multiple procedural texture effects (e.g. ["brushed_linear", "condensation_droplets"])'),
+  textureScale: z.number().min(0.25).max(10).optional(),
+  textureIntensity: z.number().min(0.15).max(2).optional(),
+});
+
+const labelDecalSchema = z.object({
+  text: z.string().min(1).max(60),
+  subtext: z.string().max(60).optional(),
+  color: z.string().optional(),
+  bgColor: z.string().optional(),
+  accentColor: z.string().optional(),
+  fontSize: z.number().int().min(16).max(220).optional(),
+  vertical: z.boolean().optional(),
+});
+
+server.tool(
+  'create_3d_model',
+  'Create, color, texture, animate, and render REAL offline PBR 3D models using bundled Three.js (zero CDN). Supports 11 multi-part presets (water_bottle, soda_can, smartphone, mug, potion_flask, speaker, trophy, sword, planet_ringed, gem_crystal, shield_badge), custom multi-part assemblies ("parts" with box, rounded_box, cylinder, capsule, sphere, torus, cone, lathe, extrude, tube, ring, polyhedra), importing .glb/.gltf/.obj ("modelPath"), OR full custom Three.js code ("customJs"). Features 26 PBR material presets (brushed_steel, polished_chrome, matte_obsidian, titanium, gold, copper, rose_gold, glossy_plastic, matte_plastic, clear_glass, frosted_glass, water_liquid, ice_crystal, carbon_fiber, rubber, leather, wood_oak, marble, ceramic, holographic, emissive_neon, etc.), 18 stackable procedural texture effects (condensation_droplets, brushed_linear, carbon_weave, hex_grid, knurled_metal, scratched_wear, frost_ice, rust_patina, marble_veins, wood_grain, glowing_circuits, etc.), wrapped label decals, 9 studio lighting rigs, 7 animations (turntable_360, hero_float, explode_parts, etc.), PNG/WebM/MOV alpha output, 4-angle QA preview sheet, and real .glb export!',
+  {
+    preset: z
+      .enum([
+        'water_bottle',
+        'soda_can',
+        'smartphone',
+        'mug',
+        'potion_flask',
+        'speaker',
+        'trophy',
+        'sword',
+        'planet_ringed',
+        'gem_crystal',
+        'shield_badge',
+      ])
+      .optional(),
+    parts: z
+      .array(
+        z.object({
+          name: z.string().optional(),
+          shape: z.enum([
+            'box',
+            'rounded_box',
+            'cylinder',
+            'capsule',
+            'sphere',
+            'torus',
+            'cone',
+            'lathe',
+            'extrude',
+            'tube',
+            'ring',
+            'icosahedron',
+            'octahedron',
+            'dodecahedron',
+          ]),
+          size: z.tuple([z.number(), z.number(), z.number()]).optional(),
+          radius: z.number().positive().optional(),
+          topRadius: z.number().min(0).optional(),
+          bottomRadius: z.number().min(0).optional(),
+          height: z.number().positive().optional(),
+          tubeRadius: z.number().positive().optional(),
+          bevel: z.number().min(0).optional(),
+          depth: z.number().positive().optional(),
+          radialSegments: z.number().int().min(6).max(128).optional(),
+          points: z.array(z.union([z.tuple([z.number(), z.number()]), z.tuple([z.number(), z.number(), z.number()])])).optional(),
+          position: z.tuple([z.number(), z.number(), z.number()]).optional(),
+          rotationDeg: z.tuple([z.number(), z.number(), z.number()]).optional(),
+          scale: z.tuple([z.number(), z.number(), z.number()]).optional(),
+          material: materialConfigSchema.optional(),
+          explodeOffset: z.tuple([z.number(), z.number(), z.number()]).optional(),
+        })
+      )
+      .optional()
+      .describe('Build any custom multi-part 3D model procedurally'),
+    modelPath: z.string().optional().describe('Optional path to import and re-material/render an existing .glb, .gltf, or .obj'),
+    customJs: z
+      .string()
+      .optional()
+      .describe('Raw Three.js JS body receiving ctx = { THREE, scene, root, makeMaterial, makeLabelTexture, helpers, params, accentColor }. May return (tSec, progress) => void.'),
+    params: z.record(z.union([z.string(), z.number(), z.boolean()])).optional(),
+    material: materialConfigSchema.optional().describe('Global PBR material & stacked procedural texture effects'),
+    accentColor: z.string().optional(),
+    label: labelDecalSchema.optional().describe('Crisp text decal wrapped onto the model or screen'),
+    showInternalCore: z.boolean().optional().describe('For water_bottle preset: cutaway translucent shell revealing glowing filter core'),
+    lighting: z
+      .enum([
+        'studio_dark',
+        'studio_bright',
+        'cyber_neon',
+        'golden_hour',
+        'arctic_ice',
+        'underwater',
+        'dramatic_rim',
+        'sunset_warm',
+        'clean_flat',
+      ])
+      .default('studio_dark'),
+    animation: z
+      .enum(['turntable_360', 'hero_float', 'pendulum', 'reveal_zoom', 'pulse_glow', 'explode_parts', 'static_still'])
+      .optional(),
+    durationSec: z.number().min(0.5).max(20).optional(),
+    fps: z.number().int().min(12).max(60).optional(),
+    width: z.number().int().min(128).max(3840).optional(),
+    height: z.number().int().min(128).max(3840).optional(),
+    outputFormat: z.enum(['png_alpha', 'png', 'webm_alpha', 'mov_alpha', 'mp4']).default('webm_alpha'),
+    backgroundColor: z.string().optional(),
+    cameraDistance: z.number().min(1.5).max(20).optional(),
+    cameraHeight: z.number().min(-5).max(10).optional(),
+    fov: z.number().min(15).max(90).optional(),
+    exportGlb: z.boolean().default(false).describe('Also save a real binary .glb 3D model file'),
+    createPreviewSheet: z.boolean().default(true).describe('Also save a 4-angle QA preview PNG'),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await create3DModel(params));
+    } catch (err) {
+      logEvent('error', 'vfx', 'model3d_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
 server.tool(
   'create_thumbnail',
   'Generate a crisp 1280x720 YouTube thumbnail PNG (or TikTok cover image) from a video frame, custom image, gradient, or completely custom HTML/CSS/SVG/Canvas markup (layout="custom_html" with {{bgDataUrl}} placeholder).',
@@ -1156,7 +1374,7 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.3 (32 tools).');
+  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.4 (33 tools).');
 }
 
 main().catch((err) => {

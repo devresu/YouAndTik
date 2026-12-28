@@ -4,7 +4,7 @@ Turn **Claude Code**, **Claude Desktop**, and **Google Antigravity** into a comp
 
 Ships as:
 - **Universal AI Skill & Plugin** (compatible with **Claude Code** via `.claude-plugin/` + `skills/youandtik/SKILL.md` and **Google Antigravity** via `plugin.json` + `skills/youandtik/SKILL.md`).
-- **32-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
+- **33-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
 - **Monochrome Tauri v2 Desktop App** with **2 clean tabs**: **Console** (live SSE tool log, self-test, copyable agent configs) and **Management** (click **YouTube** or **TikTok** to sign straight into your account via your default browser — no OAuth API keys required).
 
 ---
@@ -47,7 +47,7 @@ Every animation below was **generated directly by YouAndTik's own MCP tools** �
 
 ```mermaid
 flowchart LR
-  A["Claude Code / Claude Desktop / Antigravity"] -- "MCP (stdio JSON-RPC)" --> B["YouAndTik MCP Server (32 tools)"]
+  A["Claude Code / Claude Desktop / Antigravity"] -- "MCP (stdio JSON-RPC)" --> B["YouAndTik MCP Server (33 tools)"]
   B --> C["Recorder (FFmpeg gdigrab + dshow)"]
   B --> D["Audio Studio (edge-tts + WAV Synth + Mixer)"]
   B --> E["VFX Engine + Custom FX Library (Chromium Alpha + WebGL)"]
@@ -58,7 +58,7 @@ flowchart LR
   I -- "Manage Accounts & Sign-In" --> G
 ```
 
-1. **AI agents talk over stdio MCP** (`mcp-server/dist/index.js`) using 32 real, strongly typed tools. Zero stdout pollution — every action logs cleanly to `%APPDATA%\YouAndTik\events.jsonl`.
+1. **AI agents talk over stdio MCP** (`mcp-server/dist/index.js`) using 33 real, strongly typed tools. Zero stdout pollution — every action logs cleanly to `%APPDATA%\YouAndTik\events.jsonl`.
 2. **The Desktop App** (Tauri v2 + React) spawns a per-session Bearer-authenticated local bridge that streams those events live over SSE into the **Console** tab so you can watch every render, recording, caption pass, and upload in real time.
 3. **No API keys needed to connect accounts:** in **Management**, you click **YouTube** or **TikTok** and sign in directly using your **default Chromium browser** (e.g., Helium, Chrome, Brave, Vivaldi, Edge) inside an isolated profile folder (`%APPDATA%\YouAndTik\profiles\<accountId>`). Your password is never seen by YouAndTik; only the isolated browser session is stored locally (and deleted if you disconnect). Optional OAuth API mode (`YOUTUBE_CLIENT_ID` / `TIKTOK_CLIENT_KEY` in `.env`) is tucked inside a collapsed *Advanced* drawer for power users.
 
@@ -81,6 +81,7 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 | **Beat Sync & Multi-Screen** | Pure-Node DSP + FFmpeg `overlay` | `analyze_audio_beats` extracts real 3-band energy (bass/mid/high), BPM, and drop timestamps for `autoBeatSync` punches/flashes/shakes/glitches and reactive VFX; `create_split_screen` builds `side_by_side`, `top_bottom`, `triple_stack`, and `grid_2x2` edits with labels. |
 | **Animated Captions & Exports** | `libass` (`.ass` subtitles) + SRT/VTT | Burns word-synced kinetic captions directly in FFmpeg (`hormozi_pop`, `karaoke_fill`, `neon_glow`, `clean_minimal`, `typewriter`, `comic_slam`, `cinema_sub`), exports `.srt`/`.vtt`/`.ass`, and generates valid YouTube description chapters. |
 | **Overlays, Masks & VFX FX** | FFmpeg `overlay` / `chromakey` / `rgbashift` / `zoompan` | Composites alpha VFX, looped static PNG logos with motion (`slide_in_left`/`right`/`bottom`, `float_bob`), green-screen clips, blend modes (`screen`, `add`, `multiply`, `overlay`), `privacyBlurs` (redact secrets/faces), `spotlights`, 13 color grades, `anamorphicBars` (2.39:1), progress bars, and live audio waveforms. |
+| **3D Models & PBR Textures** | Bundled Three.js (`create_3d_model`) | Offline PBR 3D studio (11 presets, custom multi-part `parts` with lathe/extrude/tube, `.glb`/`.gltf`/`.obj` import, raw `customJs`), **26 materials** (steel, chrome, plastic, clear/frosted glass, water, carbon fiber, gold, titanium, wood, marble, holographic, neon), **18 stackable procedural textures** (condensation droplets, brushed metal, hex grid, frost, rust, circuits), wrapped labels, 9 studio rigs, 7 animations, alpha `.png`/`.webm`/`.mov`, 4-angle QA sheets, and **real `.glb` export**. |
 | **Custom FX Library (Craft Your Own Tools)** | `%APPDATA%\YouAndTik\effects\*.json` + Chromium/FFmpeg | `craft_effect`, `list_custom_effects`, `render_custom_effect`, and `delete_custom_effect` let the AI **build, validate with a live preview PNG, save, parameterize, and reuse** its own `canvas_vfx`, `glsl_shader`, and `ffmpeg_filter` effects with `{{param}}` / `window.__PARAMS`. |
 | **Visual QA, Thumbnails & Publishing** | FFmpeg `xstack` + Chromium + Studio uploaders | Extracts PNG keyframes + tiled contact sheets, renders `1280x720` thumbnails (`left_bold`, `center_impact`, `split_contrast`, or full `custom_html`), and **uploads custom thumbnails / TikTok covers in both browser sign-in mode and OAuth API mode**. |
 
@@ -255,13 +256,17 @@ npm run tauri dev
 
 ---
 
-## All 32 MCP Tools
+- **All Dependencies Included / Checked:** FFmpeg, FFprobe, Three.js (`create_3d_model`), and the SFX/Music synth are bundled offline. The **Console → Deps** panel checks Node.js, Chromium, Python, and `edge-tts` and offers one-click **Install missing** (or run `scripts\install-deps.ps1`).
+- **Auto-Updates:** Checks the latest GitHub Release on startup and prompts to download, SHA-256 verify, and launch the installer when a newer version is available.
+
+## All 33 MCP Tools
 
 | Category | Tools |
 | --- | --- |
 | **Accounts & System** | `list_connected_accounts`, `get_account_status`, `check_video_tools`, `list_recent_activity` |
 | **Recording & Analysis** | `list_capture_devices`, `record_media`, `detect_silence`, `extract_frames` |
 | **Audio & Voice Studio** | `list_voices`, `generate_voiceover`, `generate_audio`, `mix_audio_tracks`, `extract_audio`, `analyze_audio`, `analyze_audio_beats` |
+| **3D Studio & Textures** | `create_3d_model` |
 | **Custom FX Library** | `craft_effect`, `list_custom_effects`, `render_custom_effect`, `delete_custom_effect` |
 | **VFX, Shaders & Thumbnails** | `create_vfx_animation`, `generate_captions_file`, `export_subtitles`, `generate_chapters`, `create_thumbnail` |
 | **Editing & Inspection** | `edit_video`, `create_split_screen`, `create_video`, `inspect_video` |

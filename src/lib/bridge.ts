@@ -10,6 +10,7 @@ import type {
   OAuthFlowState,
   Platform,
   PublicAccount,
+  DependenciesReport,
   UpdateCheckResult,
   UpdateDownloadState,
 } from '../types';
@@ -181,6 +182,12 @@ export const bridgeApi = {
     apiFetch<UpdateCheckResult>(force ? '/api/update/check?force=1' : '/api/update/check'),
   getUpdateStatus: () => apiFetch<UpdateDownloadState>('/api/update/status'),
   installUpdate: () => apiFetch<UpdateDownloadState>('/api/update/install', { method: 'POST' }),
+  getDependencies: () => apiFetch<DependenciesReport>('/api/deps/status'),
+  installDependencies: () =>
+    apiFetch<{ installed: string[]; failed: Array<{ id: string; error: string }>; status: DependenciesReport }>(
+      '/api/deps/install',
+      { method: 'POST' }
+    ),
   getEventsStreamUrl: async () => {
     const info = await getBridgeInfo();
     const q = info.token ? `?token=${encodeURIComponent(info.token)}` : '';

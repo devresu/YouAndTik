@@ -5,7 +5,7 @@ description: Record screen/webcam/mic, analyze music beats, generate neural voic
 
 # YouAndTik Studio Workflow
 
-Use the `youandtik` MCP server tools (32 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
+Use the `youandtik` MCP server tools (33 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
 
 ## Recommended End-to-End Pipeline
 
@@ -31,6 +31,15 @@ Use the `youandtik` MCP server tools (32 tools) to handle real video production 
      - Call `list_custom_effects` to browse saved effects before authoring duplicates.
      - Call `render_custom_effect` to render any saved effect with overridden `params`, optional `audioPath` beat reactivity, `motionBlurSamples`, or (for `ffmpeg_filter`) `inputVideoPath`.
      - Call `delete_custom_effect` to remove an effect and its preview image.
+   - **Real Offline 3D PBR Models (`create_3d_model`):**
+     - Build, color, texture, animate, and render 3D models using bundled **Three.js** (100% offline, zero CDN):
+       - **11 multi-part presets:** `water_bottle` (supports `showInternalCore: true` cutaway glowing filter!), `soda_can`, `smartphone`, `mug`, `potion_flask`, `speaker`, `trophy`, `sword`, `planet_ringed`, `gem_crystal`, `shield_badge`.
+       - **Custom assemblies (`parts`):** `box`, `rounded_box`, `cylinder`, `capsule`, `sphere`, `torus`, `cone`, `lathe`, `extrude`, `tube`, `ring`, `icosahedron`, `octahedron`, `dodecahedron` + `explodeOffset`.
+       - **Import & re-texture (`modelPath`):** `.glb`, `.gltf`, or `.obj`.
+       - **Full custom Three.js (`customJs`):** receives `{ THREE, scene, root, makeMaterial, makeLabelTexture, helpers, params, accentColor }` and may return `(tSec, progress) => void`.
+       - **26 PBR materials:** `brushed_steel`, `polished_chrome`, `matte_obsidian`, `anodized_aluminum`, `titanium`, `gold`, `copper`, `rose_gold`, `glossy_plastic`, `matte_plastic`, `soft_touch_silicone`, `clear_glass`, `frosted_glass`, `tinted_glass`, `water_liquid`, `ice_crystal`, `carbon_fiber`, `matte_rubber`, `leather`, `wood_oak`, `concrete`, `marble`, `ceramic`, `velvet_fabric`, `holographic`, `emissive_neon`.
+       - **18 stackable procedural texture effects (`textureEffects`):** `brushed_linear`, `carbon_weave`, `hex_grid`, `knurled_metal`, `scratched_wear`, `condensation_droplets`, `frost_ice`, `rust_patina`, `marble_veins`, `wood_grain`, `noise_grain`, `striped_bands`, `gradient_fade`, `grid_cyber`, `hammered_metal`, `dot_matrix`, `glowing_circuits`.
+       - **Decals (`label`), 9 studio lighting rigs, 7 animations (`turntable_360`, `hero_float`, `pendulum`, `reveal_zoom`, `pulse_glow`, `explode_parts`, `static_still`), `png_alpha`/`webm_alpha`/`mov_alpha`/`mp4`, 4-angle QA contact sheet, and `exportGlb: true`!**
    - Call `analyze_audio_beats` on music/voice tracks to get exact BPM, `beatTimesSec`, and `strongDropsSec`.
    - Call `create_vfx_animation` to render deterministic one-off alpha-transparent `.webm` (`webm_alpha`) or `.mov` (`mov_alpha`) overlays (automatically produces a 4-frame `previewSheetPath` so you can visually inspect your VFX!):
      - **19 built-in presets:** `subscribe_callout`, `lower_third`, `title_card`, `countdown`, `particles_burst`, `embers_float`, `speed_lines`, `shockwave_ring`, `glitch_bars`, `lightning_strike`, `lens_flare_sweep`, `audio_reactor`, `kinetic_hook`, `callout_arrow`, `chapter_card`, `animated_chart`, `confetti_cannon`, `matrix_rain`, `like_comment_share`.

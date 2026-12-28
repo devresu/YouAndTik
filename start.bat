@@ -74,6 +74,9 @@ echo   Building MCP server...
 call npm run mcp:build
 if errorlevel 1 goto fail
 echo.
+echo   Checking & installing SFX, VFX, 3D, Voice, and Browser dependencies...
+powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\install-deps.ps1"
+echo.
 echo   All dependencies installed and MCP server compiled.
 pause
 goto menu
