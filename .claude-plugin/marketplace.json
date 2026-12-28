@@ -1,0 +1,13 @@
+{
+  "name": "youandtik-marketplace",
+  "owner": {
+    "name": "devresu"
+  },
+  "plugins": [
+    {
+      "name": "youandtik",
+      "description": "Full AI video production MCP server + skill: record, edit with FFmpeg/libass/Chromium VFX, generate voiceovers/music/SFX, make thumbnails, and post to YouTube & TikTok.",
+      "source": "./"
+    }
+  ]
+}

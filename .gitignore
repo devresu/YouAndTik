@@ -1,0 +1,29 @@
+# Secrets and environment
+.env
+.env.local
+.env.*.local
+
+# Dependencies
+node_modules/
+mcp-server/node_modules/
+
+# Build outputs
+dist/
+mcp-server/dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Local runtime / user data (never commit tokens or logs)
+data/
+*.key
+accounts.json
+events.jsonl
+settings.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
+*.tsbuildinfo
+.vscode/*
+!.vscode/extensions.json

@@ -1,0 +1,19 @@
+{
+  "name": "youandtik",
+  "displayName": "YouAndTik Studio",
+  "version": "2.0.0",
+  "description": "Record, edit, caption, color-grade, synthesize neural voiceovers & SFX/music, render custom alpha VFX/animations, create thumbnails, and post directly to YouTube and TikTok.",
+  "license": "MIT",
+  "keywords": [
+    "youtube",
+    "tiktok",
+    "video-editing",
+    "mcp",
+    "ffmpeg",
+    "vfx",
+    "captions",
+    "voiceover",
+    "screen-recorder",
+    "thumbnails"
+  ]
+}

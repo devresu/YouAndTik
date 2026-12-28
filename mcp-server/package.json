@@ -1,0 +1,27 @@
+{
+  "name": "youandtik-mcp-server",
+  "version": "1.0.0",
+  "description": "MCP server & local bridge for creating videos and posting to YouTube and TikTok",
+  "type": "module",
+  "bin": {
+    "youandtik-mcp": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -w -p tsconfig.json",
+    "start": "node dist/index.js",
+    "bridge": "node dist/bridge.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "dotenv": "^16.5.0",
+    "ffmpeg-static": "^5.2.0",
+    "ffprobe-static": "^3.1.0",
+    "playwright-core": "^1.66.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "youandtik",
+  "description": "AI video studio MCP server and desktop app: record screen/webcam/mic, generate neural voiceovers & copyright-free SFX/music, render custom alpha VFX & animations, edit/caption/grade videos, create thumbnails, and post directly to YouTube and TikTok.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List my connected YouTube and TikTok accounts and check my video studio tools",
+    "Edit my recording into a 9:16 Short with dead-air jump cuts, hormozi_pop captions, teal-orange grading, and ducked music",
+    "Create a custom alpha VFX shockwave overlay, a neural voiceover, and a 1280x720 YouTube thumbnail"
+  ]
+}

@@ -1,0 +1,142 @@
+use rand::RngCore;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use tauri::{Manager, RunEvent, State};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+const DEFAULT_PORT: u16 = 47321;
+
+#[derive(Clone, Serialize)]
+pub struct BridgeInfo {
+    pub url: String,
+    pub port: u16,
+    pub token: String,
+    pub error: Option<String>,
+}
+
+struct BridgeState {
+    info: BridgeInfo,
+    child: Mutex<Option<Child>>,
+}
+
+fn generate_token() -> String {
+    let mut bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn resolve_bridge_script() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("mcp-server").join("dist").join("bridge.js"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("mcp-server").join("dist").join("bridge.js"));
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("mcp-server").join("dist").join("bridge.js"));
+            candidates.push(dir.join("resources").join("mcp-server").join("dist").join("bridge.js"));
+            // Walk up from target/debug or target/release to workspace root
+            let mut cursor = dir.to_path_buf();
+            for _ in 0..4 {
+                if let Some(p) = cursor.parent() {
+                    cursor = p.to_path_buf();
+                    candidates.push(cursor.join("mcp-server").join("dist").join("bridge.js"));
+                }
+            }
+        }
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn spawn_bridge(port: u16, token: &str) -> Result<Child, String> {
+    let script = resolve_bridge_script().ok_or_else(|| {
+        "Could not locate mcp-server/dist/bridge.js. Run `npm run mcp:build` first.".to_string()
+    })?;
+
+    let mut cmd = Command::new("node");
+    cmd.arg(&script)
+        .env("YOUANDTIK_BRIDGE_PORT", port.to_string())
+        .env("YOUANDTIK_BRIDGE_TOKEN", token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to start Node bridge ({}): {}", script.display(), e))
+}
+
+#[tauri::command]
+fn get_bridge_info(state: State<'_, BridgeState>) -> BridgeInfo {
+    state.info.clone()
+}
+
+#[tauri::command]
+fn restart_bridge(state: State<'_, BridgeState>) -> Result<BridgeInfo, String> {
+    let mut guard = state.child.lock().map_err(|_| "Lock error".to_string())?;
+    if let Some(mut existing) = guard.take() {
+        let _ = existing.kill();
+        let _ = existing.wait();
+    }
+    let child = spawn_bridge(state.info.port, &state.info.token)?;
+    *guard = Some(child);
+    let mut next = state.info.clone();
+    next.error = None;
+    Ok(next)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let port = std::env::var("YOUANDTIK_BRIDGE_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
+    let token = generate_token();
+
+    let (child, error) = match spawn_bridge(port, &token) {
+        Ok(c) => (Some(c), None),
+        Err(err) => (None, Some(err)),
+    };
+
+    let state = BridgeState {
+        info: BridgeInfo {
+            url: format!("http://127.0.0.1:{}", port),
+            port,
+            token,
+            error,
+        },
+        child: Mutex::new(child),
+    };
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![get_bridge_info, restart_bridge])
+        .build(tauri::generate_context!())
+        .expect("error while building YouAndTik");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let state = app_handle.state::<BridgeState>();
+            let mut maybe_child = state.child.lock().ok().and_then(|mut g| g.take());
+            if let Some(ref mut child) = maybe_child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    });
+}

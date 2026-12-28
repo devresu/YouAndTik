@@ -1,0 +1,848 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { getStudioSubdir, requireFfmpeg, resolvePython, runCommand, safeFileName } from './media-bin.js';
+import { logEvent } from './store.js';
+
+export interface WordTimestamp {
+  text: string;
+  startMs: number;
+  endMs: number;
+}
+
+export interface VoiceInfo {
+  shortName: string;
+  gender: string;
+  locale: string;
+  source: 'edge-tts' | 'windows-sapi';
+}
+
+export const RECOMMENDED_VOICES: Array<{ shortName: string; style: string; gender: string }> = [
+  { shortName: 'en-US-AndrewMultilingualNeural', style: 'Warm, confident storyteller (great for YouTube)', gender: 'Male' },
+  { shortName: 'en-US-AvaMultilingualNeural', style: 'Expressive, crisp narrator (great for Shorts/TikTok)', gender: 'Female' },
+  { shortName: 'en-US-BrianMultilingualNeural', style: 'Deep, punchy explainer & tech reviews', gender: 'Male' },
+  { shortName: 'en-US-EmmaMultilingualNeural', style: 'Friendly, modern conversational host', gender: 'Female' },
+  { shortName: 'en-US-GuyNeural', style: 'Energetic documentary / news tone', gender: 'Male' },
+  { shortName: 'en-US-AriaNeural', style: 'Polished tutorial / brand narration', gender: 'Female' },
+  { shortName: 'en-US-ChristopherNeural', style: 'Calm cinematic movie-trailer narrator', gender: 'Male' },
+  { shortName: 'en-GB-RyanNeural', style: 'British crisp commentary', gender: 'Male' },
+  { shortName: 'en-GB-SoniaNeural', style: 'British warm narrator', gender: 'Female' },
+];
+
+export async function listVoices(localeFilter?: string): Promise<{
+  edgeTtsAvailable: boolean;
+  recommended: typeof RECOMMENDED_VOICES;
+  voices: VoiceInfo[];
+}> {
+  const python = await resolvePython();
+  if (python) {
+    const script = [
+      'import asyncio, json, edge_tts',
+      'async def main():',
+      '  vs = await edge_tts.list_voices()',
+      `  loc = ${JSON.stringify((localeFilter ?? '').toLowerCase())}`,
+      '  out = []',
+      '  for v in vs:',
+      '    if loc and not v.get("Locale","").lower().startswith(loc): continue',
+      '    out.append({"shortName": v["ShortName"], "gender": v.get("Gender",""), "locale": v.get("Locale",""), "source": "edge-tts"})',
+      '  print(json.dumps(out[:120]))',
+      'asyncio.run(main())',
+    ].join('\n');
+    try {
+      const r = await runCommand(python, ['-c', script], 20_000);
+      if (r.code === 0 && r.stdout.trim()) {
+        const voices = JSON.parse(r.stdout.trim()) as VoiceInfo[];
+        return { edgeTtsAvailable: true, recommended: RECOMMENDED_VOICES, voices };
+      }
+    } catch {
+      // fall through to Windows SAPI
+    }
+  }
+
+  const sapiVoices: VoiceInfo[] = [];
+  if (process.platform === 'win32') {
+    try {
+      const ps = `Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name + '|' + $_.VoiceInfo.Gender + '|' + $_.VoiceInfo.Culture }`;
+      const r = await runCommand('powershell', ['-NoProfile', '-Command', ps], 8000);
+      for (const line of r.stdout.split(/\r?\n/).filter(Boolean)) {
+        const [shortName, gender, locale] = line.split('|');
+        if (shortName) sapiVoices.push({ shortName, gender: gender || 'Unknown', locale: locale || 'en-US', source: 'windows-sapi' });
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { edgeTtsAvailable: false, recommended: RECOMMENDED_VOICES, voices: sapiVoices };
+}
+
+export interface GenerateVoiceoverInput {
+  text: string;
+  voice?: string;
+  rate?: string; // e.g. "+10%", "-5%"
+  pitch?: string; // e.g. "+2Hz", "-4Hz"
+  volume?: string; // e.g. "+0%"
+  outputFileName?: string;
+  outputPath?: string;
+  engine?: 'auto' | 'edge-tts' | 'windows-sapi';
+}
+
+export interface GenerateVoiceoverResult {
+  audioPath: string;
+  transcriptPath: string;
+  engineUsed: 'edge-tts' | 'windows-sapi';
+  voice: string;
+  durationSec: number;
+  words: WordTimestamp[];
+}
+
+async function getAudioDurationSec(filePath: string): Promise<number> {
+  const ffmpeg = await requireFfmpeg();
+  const r = await runCommand(ffmpeg, ['-i', filePath], 10_000);
+  const m = r.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  if (!m) return 0;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+}
+
+function estimateWordsAcrossDuration(text: string, durationSec: number): WordTimestamp[] {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || durationSec <= 0) return [];
+  const totalWeight = tokens.reduce((acc, w) => acc + Math.max(2, w.length), 0);
+  let cursorMs = 0;
+  return tokens.map((w) => {
+    const share = (Math.max(2, w.length) / totalWeight) * durationSec * 1000;
+    const startMs = Math.round(cursorMs);
+    cursorMs += share;
+    return { text: w, startMs, endMs: Math.round(cursorMs) };
+  });
+}
+
+export async function generateVoiceover(input: GenerateVoiceoverInput): Promise<GenerateVoiceoverResult> {
+  const text = input.text.trim();
+  if (!text) throw new Error('Voiceover text cannot be empty.');
+
+  const outDir = getStudioSubdir('audio');
+  const fileName = safeFileName(input.outputFileName || `voiceover-${Date.now()}.mp3`, '.mp3');
+  const targetPath = input.outputPath ? path.resolve(input.outputPath) : path.join(outDir, fileName);
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const transcriptPath = targetPath.replace(/\.[^.]+$/, '.words.json');
+
+  const voice = input.voice || 'en-US-AndrewMultilingualNeural';
+  const rate = input.rate || '+0%';
+  const pitch = input.pitch || '+0Hz';
+  const volume = input.volume || '+0%';
+  const enginePref = input.engine ?? 'auto';
+
+  logEvent('info', 'audio', 'tts_start', `Generating voiceover (${voice}, ${text.length} chars)...`, {
+    voice,
+    rate,
+    pitch,
+  });
+
+  if (enginePref !== 'windows-sapi') {
+    const python = await resolvePython();
+    if (python) {
+      const uid = crypto.randomUUID().slice(0, 8);
+      const tmpScript = path.join(os.tmpdir(), `yt-tts-${uid}.py`);
+      const tmpText = path.join(os.tmpdir(), `yt-tts-${uid}.txt`);
+      const tmpWords = path.join(os.tmpdir(), `yt-tts-${uid}.json`);
+      fs.writeFileSync(tmpText, text, 'utf8');
+      const py = [
+        'import asyncio, json, sys, edge_tts',
+        'async def main():',
+        `  with open(${JSON.stringify(tmpText)}, "r", encoding="utf-8") as f: txt = f.read()`,
+        `  comm = edge_tts.Communicate(txt, ${JSON.stringify(voice)}, rate=${JSON.stringify(rate)}, volume=${JSON.stringify(volume)}, pitch=${JSON.stringify(pitch)}, boundary="WordBoundary")`,
+        '  words = []',
+        `  with open(${JSON.stringify(targetPath)}, "wb") as out:`,
+        '    async for chunk in comm.stream():',
+        '      if chunk["type"] == "audio":',
+        '        out.write(chunk["data"])',
+        '      elif chunk["type"] == "WordBoundary":',
+        '        start_ms = int(chunk["offset"] / 10000)',
+        '        dur_ms = int(chunk["duration"] / 10000)',
+        '        words.append({"text": chunk["text"], "startMs": start_ms, "endMs": start_ms + max(dur_ms, 80)})',
+        `  with open(${JSON.stringify(tmpWords)}, "w", encoding="utf-8") as wf: json.dump(words, wf)`,
+        'asyncio.run(main())',
+      ].join('\n');
+      fs.writeFileSync(tmpScript, py, 'utf8');
+
+      try {
+        const res = await runCommand(python, [tmpScript], 120_000);
+        if (res.code === 0 && fs.existsSync(targetPath) && fs.statSync(targetPath).size > 256) {
+          const rawWords = fs.existsSync(tmpWords)
+            ? (JSON.parse(fs.readFileSync(tmpWords, 'utf8')) as WordTimestamp[])
+            : [];
+          const durationSec = Math.round((await getAudioDurationSec(targetPath)) * 100) / 100;
+          const words = rawWords.length > 0 ? rawWords : estimateWordsAcrossDuration(text, durationSec);
+          fs.writeFileSync(transcriptPath, JSON.stringify(words, null, 2), 'utf8');
+          logEvent(
+            'success',
+            'audio',
+            'tts_complete',
+            `Generated neural voiceover ${path.basename(targetPath)} (${durationSec}s, ${words.length} timed words).`,
+            { audioPath: targetPath, voice, durationSec }
+          );
+          return {
+            audioPath: targetPath,
+            transcriptPath,
+            engineUsed: 'edge-tts',
+            voice,
+            durationSec,
+            words,
+          };
+        }
+        if (enginePref === 'edge-tts') {
+          throw new Error(`edge-tts failed: ${res.stderr.slice(-600)}`);
+        }
+      } finally {
+        for (const f of [tmpScript, tmpText, tmpWords]) {
+          try {
+            if (fs.existsSync(f)) fs.unlinkSync(f);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } else if (enginePref === 'edge-tts') {
+      throw new Error('Python + edge-tts not available.');
+    }
+  }
+
+  // Offline Windows SAPI fallback (renders WAV, converts to MP3 if requested)
+  if (process.platform !== 'win32') {
+    throw new Error('edge-tts failed and Windows SAPI fallback is unavailable on this OS.');
+  }
+  const sapiUid = crypto.randomUUID().slice(0, 8);
+  const tmpWav = path.join(os.tmpdir(), `yt-sapi-${sapiUid}.wav`);
+  const tmpTxt = path.join(os.tmpdir(), `yt-sapi-${sapiUid}.txt`);
+  fs.writeFileSync(tmpTxt, text, 'utf8');
+  const rateNum = Math.max(-10, Math.min(10, Math.round(parseFloat(rate) / 10) || 0));
+  const safeVoiceSelect = input.voice && /^Microsoft /i.test(input.voice)
+    ? `try { $s.SelectVoice('${input.voice.replace(/'/g, "''")}') } catch {};`
+    : '';
+  const ps = [
+    'Add-Type -AssemblyName System.Speech;',
+    '$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;',
+    safeVoiceSelect,
+    `$s.Rate = ${rateNum};`,
+    `$s.SetOutputToWaveFile('${tmpWav.replace(/'/g, "''")}');`,
+    `$t = Get-Content -Raw -Encoding UTF8 '${tmpTxt.replace(/'/g, "''")}';`,
+    '$s.Speak($t);',
+    '$s.Dispose();',
+  ].join(' ');
+  try {
+    const r = await runCommand('powershell', ['-NoProfile', '-Command', ps], 90_000);
+    if (r.code !== 0 || !fs.existsSync(tmpWav)) {
+      throw new Error(`Windows SAPI TTS failed: ${r.stderr}`);
+    }
+    const ffmpeg = await requireFfmpeg();
+    if (targetPath.toLowerCase().endsWith('.wav')) {
+      fs.copyFileSync(tmpWav, targetPath);
+    } else {
+      const conv = await runCommand(
+        ffmpeg,
+        ['-y', '-i', tmpWav, '-c:a', 'libmp3lame', '-b:a', '192k', targetPath],
+        60_000
+      );
+      if (conv.code !== 0) {
+        throw new Error(`Failed to encode voiceover MP3: ${conv.stderr.slice(-400)}`);
+      }
+    }
+    const durationSec = Math.round((await getAudioDurationSec(targetPath)) * 100) / 100;
+    const words = estimateWordsAcrossDuration(text, durationSec);
+    fs.writeFileSync(transcriptPath, JSON.stringify(words, null, 2), 'utf8');
+    logEvent('success', 'audio', 'tts_complete', `Generated Windows SAPI voiceover (${durationSec}s).`, {
+      audioPath: targetPath,
+    });
+    return {
+      audioPath: targetPath,
+      transcriptPath,
+      engineUsed: 'windows-sapi',
+      voice: 'Windows SAPI Default',
+      durationSec,
+      words,
+    };
+  } finally {
+    for (const f of [tmpWav, tmpTxt]) {
+      try {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/* ==========================================================================
+ * Procedural Copyright-Free SFX & Background Music Synthesizer (Pure Node)
+ * Writes clean 44.1kHz 16-bit stereo WAV directly with zero external downloads
+ * ========================================================================== */
+
+const SAMPLE_RATE = 44100;
+
+function writeStereoWav(filePath: string, left: Float32Array, right: Float32Array): void {
+  const numSamples = left.length;
+  const dataSize = numSamples * 4;
+  const buf = Buffer.allocUnsafe(44 + dataSize);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(2, 22); // stereo
+  buf.writeUInt32LE(SAMPLE_RATE, 24);
+  buf.writeUInt32LE(SAMPLE_RATE * 4, 28);
+  buf.writeUInt16LE(4, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataSize, 40);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const l = Math.max(-1, Math.min(1, left[i]));
+    const r = Math.max(-1, Math.min(1, right[i]));
+    buf.writeInt16LE(Math.round(l * 32767), offset);
+    buf.writeInt16LE(Math.round(r * 32767), offset + 2);
+    offset += 4;
+  }
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, buf);
+}
+
+// Deterministic seeded PRNG for consistent procedural noise
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function midiToHz(midi: number): number {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+export type SfxPreset =
+  | 'whoosh'
+  | 'riser'
+  | 'impact_boom'
+  | 'bass_drop'
+  | 'glitch'
+  | 'pop'
+  | 'click'
+  | 'sparkle_chime'
+  | 'tape_stop'
+  | 'heartbeat'
+  | 'typing'
+  | 'camera_shutter'
+  | 'notification'
+  | 'sweep_up'
+  | 'sweep_down';
+
+export type MusicPreset =
+  | 'lofi_chill'
+  | 'synth_pulse'
+  | 'dark_ambient'
+  | 'trap_beat'
+  | 'upbeat_electronic'
+  | 'cinematic_drone'
+  | 'tension_build';
+
+export interface GenerateAudioInput {
+  kind: 'sfx' | 'music';
+  preset: SfxPreset | MusicPreset;
+  durationSec?: number;
+  bpm?: number;
+  intensity?: number; // 0.2 .. 1.5
+  rootMidi?: number; // base note (e.g. 57=A3, 60=C4)
+  seed?: number;
+  outputFileName?: string;
+  outputPath?: string;
+}
+
+export async function generateProceduralAudio(input: GenerateAudioInput): Promise<{
+  audioPath: string;
+  kind: 'sfx' | 'music';
+  preset: string;
+  durationSec: number;
+  sampleRate: number;
+}> {
+  const defaultDur =
+    input.kind === 'music'
+      ? 20
+      : input.preset === 'riser' || input.preset === 'bass_drop' || input.preset === 'heartbeat'
+      ? 2.2
+      : input.preset === 'whoosh' || input.preset === 'impact_boom' || input.preset === 'sweep_up' || input.preset === 'sweep_down'
+      ? 1.1
+      : input.preset === 'typing'
+      ? 1.6
+      : 0.6;
+
+  const durationSec = Math.max(0.15, Math.min(180, input.durationSec ?? defaultDur));
+  const n = Math.floor(durationSec * SAMPLE_RATE);
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+  const intensity = Math.max(0.2, Math.min(1.5, input.intensity ?? 0.9));
+  const rand = mulberry32(input.seed ?? Date.now() & 0xffffff);
+  const bpm = Math.max(60, Math.min(180, input.bpm ?? (input.preset === 'lofi_chill' ? 84 : input.preset === 'trap_beat' ? 140 : 118)));
+  const root = input.rootMidi ?? (input.preset === 'dark_ambient' || input.preset === 'tension_build' ? 45 : 57);
+
+  if (input.kind === 'sfx') {
+    let lpL = 0;
+    let lpR = 0;
+    let phase = 0;
+    switch (input.preset as SfxPreset) {
+      case 'whoosh': {
+        for (let i = 0; i < n; i++) {
+          const p = i / n;
+          const env = Math.sin(Math.PI * Math.pow(p, 0.85));
+          const cutoff = 0.015 + 0.35 * Math.sin(Math.PI * p);
+          lpL += cutoff * ((rand() * 2 - 1) - lpL);
+          lpR += cutoff * ((rand() * 2 - 1) - lpR);
+          const pan = 0.2 + 0.8 * p;
+          left[i] = lpL * env * (1 - pan * 0.4) * intensity * 1.15;
+          right[i] = lpR * env * (0.6 + pan * 0.4) * intensity * 1.15;
+        }
+        break;
+      }
+      case 'riser': {
+        for (let i = 0; i < n; i++) {
+          const p = i / n;
+          const freq = 90 * Math.pow(18, p * p);
+          phase += (2 * Math.PI * freq) / SAMPLE_RATE;
+          const env = Math.pow(p, 1.8) * (p > 0.96 ? (1 - p) / 0.04 : 1);
+          const noise = (rand() * 2 - 1) * 0.22 * p;
+          const cutoff = 0.02 + 0.45 * p * p;
+          lpL += cutoff * (noise - lpL);
+          const tone = Math.sin(phase) * 0.35 + Math.sin(phase * 1.5) * 0.16;
+          left[i] = (tone + lpL) * env * intensity;
+          right[i] = (Math.sin(phase + 0.15) * 0.35 + lpL * 1.1) * env * intensity;
+        }
+        break;
+      }
+      case 'impact_boom':
+      case 'bass_drop': {
+        const startHz = input.preset === 'bass_drop' ? 190 : 145;
+        const endHz = input.preset === 'bass_drop' ? 32 : 36;
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const p = i / n;
+          const freq = endHz + (startHz - endHz) * Math.exp(-t * 5.2);
+          phase += (2 * Math.PI * freq) / SAMPLE_RATE;
+          const sub = Math.sin(phase) * Math.exp(-t * (input.preset === 'bass_drop' ? 1.5 : 3.1));
+          const punch = (rand() * 2 - 1) * Math.exp(-t * 28) * 0.45;
+          const sat = Math.tanh((sub * 1.8 + punch) * intensity);
+          const fade = p > 0.9 ? (1 - p) / 0.1 : 1;
+          left[i] = sat * fade * 0.92;
+          right[i] = sat * fade * 0.92;
+        }
+        break;
+      }
+      case 'glitch': {
+        let holdL = 0;
+        let holdR = 0;
+        let step = 1;
+        for (let i = 0; i < n; i++) {
+          const p = i / n;
+          if (i % 1800 === 0) step = 1 + Math.floor(rand() * 28);
+          if (i % step === 0) {
+            const gate = rand() > 0.25 ? 1 : 0;
+            holdL = (rand() * 2 - 1) * gate;
+            holdR = (rand() * 2 - 1) * gate;
+          }
+          const env = (1 - p * 0.5) * (p > 0.9 ? (1 - p) / 0.1 : 1);
+          left[i] = holdL * env * intensity * 0.6;
+          right[i] = holdR * env * intensity * 0.6;
+        }
+        break;
+      }
+      case 'pop': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const freq = 220 + 480 * Math.exp(-t * 36);
+          phase += (2 * Math.PI * freq) / SAMPLE_RATE;
+          const env = Math.exp(-t * 26);
+          const s = Math.sin(phase) * env * intensity * 0.9;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'click': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const env = Math.exp(-t * 140);
+          const s = ((rand() * 2 - 1) * 0.6 + Math.sin(2 * Math.PI * 2400 * t) * 0.4) * env * intensity;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'sparkle_chime':
+      case 'notification': {
+        const notes = input.preset === 'notification' ? [659.25, 987.77] : [783.99, 1046.5, 1318.5, 1567.98, 2093.0];
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          let sumL = 0;
+          let sumR = 0;
+          notes.forEach((hz, idx) => {
+            const dt = t - idx * (input.preset === 'notification' ? 0.1 : 0.055);
+            if (dt > 0) {
+              const e = Math.exp(-dt * 5.2);
+              const val = (Math.sin(2 * Math.PI * hz * dt) + 0.25 * Math.sin(2 * Math.PI * hz * 2 * dt)) * e;
+              sumL += val * (idx % 2 === 0 ? 1 : 0.55);
+              sumR += val * (idx % 2 === 0 ? 0.55 : 1);
+            }
+          });
+          left[i] = Math.tanh(sumL * 0.35 * intensity);
+          right[i] = Math.tanh(sumR * 0.35 * intensity);
+        }
+        break;
+      }
+      case 'tape_stop': {
+        for (let i = 0; i < n; i++) {
+          const p = i / n;
+          const freq = 420 * Math.pow(1 - p, 1.9) + 28;
+          phase += (2 * Math.PI * freq) / SAMPLE_RATE;
+          const env = (1 - Math.pow(p, 3));
+          const s = (Math.sin(phase) * 0.55 + Math.sin(phase * 2) * 0.22) * env * intensity;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'heartbeat': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const beat = t % 0.85;
+          const thump1 = beat < 0.22 ? Math.sin(2 * Math.PI * 58 * beat) * Math.exp(-beat * 18) : 0;
+          const thump2 = beat > 0.24 && beat < 0.45 ? Math.sin(2 * Math.PI * 52 * (beat - 0.24)) * Math.exp(-(beat - 0.24) * 20) * 0.72 : 0;
+          const s = Math.tanh((thump1 + thump2) * 2.2 * intensity) * 0.85;
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'typing': {
+        const keyTimes: number[] = [];
+        let cursor = 0.03;
+        while (cursor < durationSec - 0.05) {
+          keyTimes.push(cursor);
+          cursor += 0.055 + rand() * 0.09;
+        }
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          let sum = 0;
+          for (const kt of keyTimes) {
+            const dt = t - kt;
+            if (dt >= 0 && dt < 0.035) {
+              sum += ((rand() * 2 - 1) * 0.7 + Math.sin(2 * Math.PI * (1600 + (kt * 900) % 700) * dt) * 0.3) * Math.exp(-dt * 120);
+            }
+          }
+          left[i] = Math.tanh(sum * intensity * 0.75);
+          right[i] = Math.tanh(sum * intensity * 0.72);
+        }
+        break;
+      }
+      case 'camera_shutter': {
+        for (let i = 0; i < n; i++) {
+          const t = i / SAMPLE_RATE;
+          const click1 = t < 0.045 ? (rand() * 2 - 1) * Math.exp(-t * 95) : 0;
+          const click2 = t > 0.07 && t < 0.14 ? (rand() * 2 - 1) * Math.exp(-(t - 0.07) * 70) * 0.8 : 0;
+          const mech = Math.sin(2 * Math.PI * 1950 * t) * Math.exp(-t * 60) * 0.2;
+          const s = Math.tanh((click1 + click2 + mech) * intensity * 1.1);
+          left[i] = s;
+          right[i] = s;
+        }
+        break;
+      }
+      case 'sweep_up':
+      case 'sweep_down': {
+        for (let i = 0; i < n; i++) {
+          const p = i / n;
+          const f = input.preset === 'sweep_up' ? 140 * Math.pow(10, p) : 1400 * Math.pow(0.1, p);
+          phase += (2 * Math.PI * f) / SAMPLE_RATE;
+          const env = Math.sin(Math.PI * p);
+          left[i] = Math.sin(phase) * env * 0.55 * intensity;
+          right[i] = Math.sin(phase + 0.3) * env * 0.55 * intensity;
+        }
+        break;
+      }
+      default: {
+        throw new Error(`Unknown SFX preset: ${input.preset}`);
+      }
+    }
+  } else {
+    // Music generator (chord progression + bass + drums + atmosphere)
+    const beatSec = 60 / bpm;
+    const barSec = beatSec * 4;
+    const chordsMinor = [
+      [0, 3, 7, 10], // i7
+      [8, 12, 15, 19], // VI7
+      [3, 7, 10, 14], // III7
+      [10, 14, 17, 22], // VII7
+    ];
+    let lpL = 0;
+    let lpR = 0;
+    const preset = input.preset as MusicPreset;
+
+    for (let i = 0; i < n; i++) {
+      const t = i / SAMPLE_RATE;
+      const barIdx = Math.floor(t / barSec) % chordsMinor.length;
+      const beatPos = (t % beatSec) / beatSec;
+      const halfBeatPos = (t % (beatSec / 2)) / (beatSec / 2);
+      const chord = chordsMinor[barIdx];
+      const masterFade = Math.min(1, t / 1.2) * Math.min(1, (durationSec - t) / 1.8);
+
+      let padL = 0;
+      let padR = 0;
+      for (let c = 0; c < chord.length; c++) {
+        const hz = midiToHz(root + chord[c]);
+        const det = 1 + (c - 1.5) * 0.0025;
+        if (preset === 'lofi_chill') {
+          padL += Math.sin(2 * Math.PI * hz * t) * 0.11;
+          padR += Math.sin(2 * Math.PI * hz * det * t) * 0.11;
+        } else if (preset === 'synth_pulse' || preset === 'upbeat_electronic') {
+          const saw = (2 * ((hz * t) % 1) - 1) * 0.06;
+          padL += saw + Math.sin(2 * Math.PI * hz * 0.5 * t) * 0.04;
+          padR += (2 * ((hz * det * t) % 1) - 1) * 0.06 + Math.sin(2 * Math.PI * hz * 0.5 * t) * 0.04;
+        } else {
+          padL += Math.sin(2 * Math.PI * hz * t + Math.sin(2 * Math.PI * 0.25 * t) * 0.4) * 0.12;
+          padR += Math.sin(2 * Math.PI * hz * det * t + Math.sin(2 * Math.PI * 0.21 * t) * 0.4) * 0.12;
+        }
+      }
+
+      // Bassline
+      const bassHz = midiToHz(root - 12 + chord[0]);
+      const bassEnv =
+        preset === 'synth_pulse' || preset === 'upbeat_electronic'
+          ? Math.exp(-halfBeatPos * 5.2)
+          : preset === 'trap_beat'
+          ? Math.exp(-beatPos * 2.5)
+          : 0.7;
+      const bass = Math.sin(2 * Math.PI * bassHz * t) * 0.28 * bassEnv;
+
+      // Drums
+      let kick = 0;
+      let snare = 0;
+      let hat = 0;
+      const beatInBar = Math.floor(t / beatSec) % 4;
+      const bt = t % beatSec;
+
+      if (preset === 'lofi_chill' || preset === 'synth_pulse' || preset === 'upbeat_electronic' || preset === 'trap_beat') {
+        const kickHit =
+          preset === 'trap_beat'
+            ? beatInBar === 0 || (beatInBar === 2 && beatPos > 0.48)
+            : preset === 'lofi_chill'
+            ? beatInBar === 0 || beatInBar === 2
+            : true;
+        if (kickHit) {
+          const kTime = preset === 'trap_beat' && beatInBar === 2 ? bt - beatSec * 0.5 : bt;
+          if (kTime >= 0 && kTime < 0.25) {
+            kick = Math.sin(2 * Math.PI * (48 + 90 * Math.exp(-kTime * 28)) * kTime) * Math.exp(-kTime * 11) * 0.48;
+          }
+        }
+        if ((beatInBar === 1 || beatInBar === 3) && bt < 0.16) {
+          snare = (rand() * 2 - 1) * Math.exp(-bt * 24) * (preset === 'lofi_chill' ? 0.16 : 0.24);
+        }
+        const ht = t % (preset === 'trap_beat' ? beatSec / 4 : beatSec / 2);
+        if (ht < 0.04) {
+          hat = (rand() * 2 - 1) * Math.exp(-ht * 90) * 0.09;
+        }
+      } else if (preset === 'tension_build') {
+        const prog = t / durationSec;
+        kick = beatInBar % 2 === 0 && bt < 0.22 ? Math.sin(2 * Math.PI * 52 * bt) * Math.exp(-bt * 12) * (0.2 + 0.4 * prog) : 0;
+      }
+
+      // Warm low-pass on pad
+      const cutoff = preset === 'lofi_chill' ? 0.08 : preset === 'dark_ambient' ? 0.05 : 0.22;
+      lpL += cutoff * (padL - lpL);
+      lpR += cutoff * (padR - lpR);
+
+      // Gentle vinyl crackle for lofi
+      const crackle = preset === 'lofi_chill' && rand() > 0.9985 ? (rand() * 2 - 1) * 0.06 : 0;
+
+      left[i] = Math.tanh((lpL + bass + kick + snare + hat + crackle) * intensity * masterFade * 0.95);
+      right[i] = Math.tanh((lpR + bass + kick + snare * 0.96 + hat * 1.05 + crackle) * intensity * masterFade * 0.95);
+    }
+  }
+
+  const outDir = getStudioSubdir('audio');
+  const fileName = safeFileName(input.outputFileName || `${input.kind}-${input.preset}-${Date.now()}.wav`, '.wav');
+  const audioPath = input.outputPath ? path.resolve(input.outputPath) : path.join(outDir, fileName);
+  writeStereoWav(audioPath, left, right);
+
+  logEvent('success', 'audio', 'audio_generated', `Generated ${input.kind} "${input.preset}" (${durationSec.toFixed(1)}s) -> ${path.basename(audioPath)}`, {
+    audioPath,
+    kind: input.kind,
+    preset: input.preset,
+    durationSec,
+  });
+
+  return { audioPath, kind: input.kind, preset: input.preset, durationSec, sampleRate: SAMPLE_RATE };
+}
+
+export interface MixAudioTrack {
+  path: string;
+  role?: 'voice' | 'music' | 'sfx' | 'bed';
+  startSec?: number;
+  volume?: number; // linear 0..3
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  loop?: boolean;
+  speed?: number; // 0.5..2.0
+  denoise?: boolean;
+  reverb?: boolean;
+}
+
+export interface MixAudioInput {
+  tracks: MixAudioTrack[];
+  durationSec?: number;
+  duckMusicUnderVoice?: boolean;
+  normalizeLufs?: boolean; // EBU R128 -14 LUFS for YouTube/TikTok
+  outputFileName?: string;
+  outputPath?: string;
+}
+
+export async function mixAudioTracks(input: MixAudioInput): Promise<{ audioPath: string; durationSec: number }> {
+  if (!input.tracks || input.tracks.length === 0) {
+    throw new Error('Provide at least one audio track to mix.');
+  }
+  const ffmpeg = await requireFfmpeg();
+  const outDir = getStudioSubdir('audio');
+  const fileName = safeFileName(input.outputFileName || `mix-${Date.now()}.m4a`, '.m4a');
+  const audioPath = input.outputPath ? path.resolve(input.outputPath) : path.join(outDir, fileName);
+  fs.mkdirSync(path.dirname(audioPath), { recursive: true });
+
+  const args: string[] = ['-y'];
+  const filters: string[] = [];
+  const voiceLabels: string[] = [];
+  const musicLabels: string[] = [];
+  const otherLabels: string[] = [];
+
+  for (let i = 0; i < input.tracks.length; i++) {
+    const tr = input.tracks[i];
+    const resolved = path.resolve(tr.path);
+    if (!fs.existsSync(resolved)) throw new Error(`Audio track not found: ${resolved}`);
+    if (tr.loop) args.push('-stream_loop', '-1');
+    args.push('-i', resolved);
+
+    const chain: string[] = ['aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo'];
+    if (tr.denoise) chain.push('highpass=f=80', 'afftdn=nf=-25');
+    if (tr.speed && Math.abs(tr.speed - 1) > 0.01) {
+      let sp = Math.max(0.25, Math.min(4, tr.speed));
+      while (sp > 2) {
+        chain.push('atempo=2.0');
+        sp /= 2;
+      }
+      while (sp < 0.5) {
+        chain.push('atempo=0.5');
+        sp *= 2;
+      }
+      if (Math.abs(sp - 1) > 0.01) chain.push(`atempo=${sp.toFixed(4)}`);
+    }
+    if (tr.reverb) chain.push('aecho=0.8:0.75:45|90:0.25|0.18');
+    const vol = Math.max(0, Math.min(3, tr.volume ?? (tr.role === 'music' ? 0.3 : 1)));
+    chain.push(`volume=${vol}`);
+    if (tr.fadeInSec && tr.fadeInSec > 0) {
+      chain.push(`afade=t=in:st=0:d=${tr.fadeInSec}`);
+    }
+    if (tr.fadeOutSec && tr.fadeOutSec > 0) {
+      const targetDur = input.durationSec ?? (tr.loop ? 0 : await getAudioDurationSec(resolved));
+      if (targetDur > 0) {
+        const st = Math.max(0, targetDur - tr.fadeOutSec);
+        chain.push(`afade=t=out:st=${st.toFixed(3)}:d=${tr.fadeOutSec}`);
+      }
+    }
+    if (tr.startSec && tr.startSec > 0) {
+      const ms = Math.round(tr.startSec * 1000);
+      chain.push(`adelay=${ms}|${ms}`);
+    }
+    const label = `tr${i}`;
+    filters.push(`[${i}:a]${chain.join(',')}[${label}]`);
+    if (tr.role === 'voice') voiceLabels.push(`[${label}]`);
+    else if (tr.role === 'music') musicLabels.push(`[${label}]`);
+    else otherLabels.push(`[${label}]`);
+  }
+
+  let finalLabel = 'mixed';
+  if (input.duckMusicUnderVoice !== false && voiceLabels.length > 0 && musicLabels.length > 0) {
+    // Mix all voice tracks -> [vbus]; split for sidechain key
+    if (voiceLabels.length > 1) {
+      filters.push(`${voiceLabels.join('')}amix=inputs=${voiceLabels.length}:normalize=0[vbus]`);
+    } else {
+      filters.push(`${voiceLabels[0]}anull[vbus]`);
+    }
+    filters.push('[vbus]asplit=2[vmain][vkey]');
+
+    if (musicLabels.length > 1) {
+      filters.push(`${musicLabels.join('')}amix=inputs=${musicLabels.length}:normalize=0[mbus]`);
+    } else {
+      filters.push(`${musicLabels[0]}anull[mbus]`);
+    }
+    filters.push('[mbus][vkey]sidechaincompress=threshold=0.04:ratio=7:attack=15:release=320[mduck]');
+    const bus = ['[vmain]', '[mduck]', ...otherLabels];
+    filters.push(`${bus.join('')}amix=inputs=${bus.length}:duration=longest:normalize=0[${finalLabel}]`);
+  } else {
+    const all = [...voiceLabels, ...musicLabels, ...otherLabels];
+    if (all.length === 1) {
+      filters.push(`${all[0]}anull[${finalLabel}]`);
+    } else {
+      filters.push(`${all.join('')}amix=inputs=${all.length}:duration=longest:normalize=0[${finalLabel}]`);
+    }
+  }
+
+  if (input.normalizeLufs !== false) {
+    filters.push(`[${finalLabel}]loudnorm=I=-14:TP=-1.5:LRA=11[outa]`);
+    finalLabel = 'outa';
+  }
+
+  args.push('-filter_complex', filters.join(';'), '-map', `[${finalLabel}]`);
+  if (input.durationSec && input.durationSec > 0) {
+    args.push('-t', String(input.durationSec));
+  }
+  const ext = path.extname(audioPath).toLowerCase();
+  if (ext === '.wav') args.push('-c:a', 'pcm_s16le');
+  else if (ext === '.mp3') args.push('-c:a', 'libmp3lame', '-b:a', '192k');
+  else args.push('-c:a', 'aac', '-b:a', '192k');
+  args.push(audioPath);
+
+  const res = await runCommand(ffmpeg, args, 180_000);
+  if (res.code !== 0) {
+    throw new Error(`Audio mix failed: ${res.stderr.slice(-900)}`);
+  }
+  const durationSec = Math.round((await getAudioDurationSec(audioPath)) * 100) / 100;
+  logEvent('success', 'audio', 'audio_mixed', `Mixed ${input.tracks.length} audio track(s) -> ${path.basename(audioPath)} (${durationSec}s).`, {
+    audioPath,
+    durationSec,
+  });
+  return { audioPath, durationSec };
+}
+
+export async function extractAudioFromVideo(
+  videoPath: string,
+  format: 'wav' | 'mp3' | 'm4a' = 'wav',
+  outputPath?: string
+): Promise<{ audioPath: string; durationSec: number }> {
+  const resolved = path.resolve(videoPath);
+  if (!fs.existsSync(resolved)) throw new Error(`Video not found: ${resolved}`);
+  const ffmpeg = await requireFfmpeg();
+  const outDir = getStudioSubdir('audio');
+  const dest = outputPath
+    ? path.resolve(outputPath)
+    : path.join(outDir, `${path.basename(resolved, path.extname(resolved))}-${Date.now()}.${format}`);
+  const args = ['-y', '-i', resolved, '-vn'];
+  if (format === 'wav') args.push('-c:a', 'pcm_s16le', '-ar', '44100', '-ac', '2');
+  else if (format === 'mp3') args.push('-c:a', 'libmp3lame', '-b:a', '192k');
+  else args.push('-c:a', 'aac', '-b:a', '192k');
+  args.push(dest);
+
+  const res = await runCommand(ffmpeg, args, 120_000);
+  if (res.code !== 0) throw new Error(`Audio extraction failed: ${res.stderr.slice(-600)}`);
+  const durationSec = Math.round((await getAudioDurationSec(dest)) * 100) / 100;
+  return { audioPath: dest, durationSec };
+}

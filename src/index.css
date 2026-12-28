@@ -1,0 +1,153 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background: #09090b;
+    color: #fafafa;
+  }
+
+  * {
+    border-color: #27272d;
+  }
+}
+
+/* Custom minimal scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #27272d;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}
+
+/* Startup VFX animations */
+@keyframes yt-scan-sweep {
+  0% {
+    transform: translateX(-120%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(120%);
+    opacity: 0;
+  }
+}
+
+@keyframes yt-ring-expand {
+  0% {
+    transform: scale(0.72) rotate(-18deg);
+    opacity: 0;
+  }
+  50% {
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+    opacity: 0.25;
+  }
+}
+
+@keyframes yt-stroke-draw {
+  0% {
+    stroke-dashoffset: 180;
+    opacity: 0.2;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes yt-word-rise {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+    letter-spacing: 0.55em;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    letter-spacing: 0.28em;
+  }
+}
+
+@keyframes yt-panel-in {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.99);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes yt-pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.animate-scan-sweep {
+  animation: yt-scan-sweep 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-ring-expand {
+  animation: yt-ring-expand 0.85s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-stroke-draw {
+  stroke-dasharray: 180;
+  stroke-dashoffset: 180;
+  animation: yt-stroke-draw 0.65s cubic-bezier(0.22, 1, 0.36, 1) 0.12s forwards;
+}
+
+.animate-word-rise {
+  animation: yt-word-rise 0.65s cubic-bezier(0.16, 1, 0.3, 1) 0.24s both;
+}
+
+.animate-panel-in {
+  animation: yt-panel-in 0.26s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-pulse-dot {
+  animation: yt-pulse-dot 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-scan-sweep,
+  .animate-ring-expand,
+  .animate-stroke-draw,
+  .animate-word-rise,
+  .animate-panel-in,
+  .animate-pulse-dot {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+    stroke-dashoffset: 0 !important;
+  }
+}

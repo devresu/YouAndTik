@@ -1,0 +1,875 @@
+#!/usr/bin/env node
+import path from 'node:path';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import {
+  extractAudioFromVideo,
+  generateProceduralAudio,
+  generateVoiceover,
+  listVoices,
+  mixAudioTracks,
+} from './core/audio.js';
+import {
+  uploadTikTokViaBrowser,
+  uploadYouTubeViaBrowser,
+  verifyBrowserAccount,
+} from './core/browser.js';
+import { getOAuthConfigStatus, loadEnvFiles } from './core/config.js';
+import { editVideo } from './core/editor.js';
+import { getStudioSubdir, safeFileName } from './core/media-bin.js';
+import { testAccountConnection } from './core/oauth.js';
+import {
+  detectSilence,
+  getRecordingStatus,
+  listCaptureDevices,
+  startOrRecordCapture,
+  stopRecording,
+} from './core/recorder.js';
+import {
+  getAccountById,
+  getSettings,
+  listPublicAccounts,
+  logEvent,
+  readRecentEvents,
+  resolveAccount,
+} from './core/store.js';
+import {
+  fetchTikTokPublishStatus,
+  queryTikTokCreatorInfo,
+  uploadTikTokVideo,
+} from './core/tiktok.js';
+import {
+  buildAssCaptions,
+  createThumbnail,
+  createVfxAnimation,
+  extractFrames,
+} from './core/vfx.js';
+import { checkVideoTools, createVideo, inspectVideo } from './core/video.js';
+import { uploadYouTubeVideo } from './core/youtube.js';
+
+loadEnvFiles();
+
+function okJson(payload: unknown) {
+  return {
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+  };
+}
+
+function errJson(err: unknown) {
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text' as const,
+        text: message,
+      },
+    ],
+  };
+}
+
+const wordSchema = z.object({
+  text: z.string(),
+  startMs: z.number(),
+  endMs: z.number(),
+});
+
+const captionOptionsSchema = z.object({
+  style: z
+    .enum([
+      'hormozi_pop',
+      'karaoke_fill',
+      'neon_glow',
+      'clean_minimal',
+      'typewriter',
+      'comic_slam',
+      'cinema_sub',
+    ])
+    .default('hormozi_pop'),
+  words: z.array(wordSchema).optional().describe('Exact word timestamps (from generate_voiceover)'),
+  wordsJsonPath: z.string().optional().describe('Path to .words.json returned by generate_voiceover'),
+  srtPath: z.string().optional().describe('Optional path to an .srt subtitle file'),
+  segments: z
+    .array(z.object({ text: z.string(), startSec: z.number(), endSec: z.number() }))
+    .optional()
+    .describe('Explicit timed caption phrases'),
+  scriptText: z.string().optional().describe('Plain text auto-timed evenly across the video duration'),
+  totalDurationSec: z.number().optional(),
+  fontName: z.string().optional(),
+  fontSize: z.number().int().min(16).max(200).optional(),
+  primaryColor: z.string().optional().describe('Hex color e.g. #FFFFFF'),
+  highlightColor: z.string().optional().describe('Active word hex color e.g. #FFE500 or #00F5FF'),
+  outlineColor: z.string().optional(),
+  position: z.enum(['top', 'center', 'lower_third', 'bottom']).optional(),
+  marginV: z.number().int().optional(),
+  uppercase: z.boolean().optional(),
+  maxWordsPerGroup: z.number().int().min(1).max(10).optional(),
+  safeZone: z.boolean().optional(),
+});
+
+const server = new McpServer({
+  name: 'youandtik',
+  version: '2.0.0',
+});
+
+/* ---------------- 1. Accounts & System ---------------- */
+
+server.tool(
+  'list_connected_accounts',
+  'List all YouTube and TikTok accounts connected in YouAndTik that the agent can inspect or post to (credentials/tokens are never exposed).',
+  {
+    platform: z.enum(['youtube', 'tiktok']).optional().describe('Optional filter by platform'),
+  },
+  async ({ platform }) => {
+    try {
+      const accounts = listPublicAccounts(platform);
+      const oauthConfig = getOAuthConfigStatus();
+      const settings = getSettings();
+      logEvent(
+        'info',
+        'mcp',
+        'list_connected_accounts',
+        `Agent listed ${accounts.length} connected account(s)${platform ? ` (${platform})` : ''}.`
+      );
+      return okJson({
+        accounts,
+        defaults: {
+          youtubePrivacy: settings.youtubeDefaultPrivacy,
+          tiktokMode: settings.tiktokDefaultMode,
+          tiktokPrivacy: settings.tiktokDefaultPrivacy,
+          outputDirectory: settings.outputDirectory,
+        },
+        oauthAppConfigured: {
+          youtube: oauthConfig.youtubeConfigured,
+          tiktok: oauthConfig.tiktokConfigured,
+        },
+      });
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'get_account_status',
+  'Verify a connected YouTube or TikTok account live (checks saved browser session or OAuth API token).',
+  {
+    accountId: z.string().describe('Account ID returned by list_connected_accounts'),
+  },
+  async ({ accountId }) => {
+    try {
+      const raw = getAccountById(accountId);
+      const account =
+        raw && (raw.authType ?? 'oauth') === 'browser_session'
+          ? await verifyBrowserAccount(accountId)
+          : await testAccountConnection(accountId);
+      return okJson(account);
+    } catch (err) {
+      logEvent('error', 'mcp', 'get_account_status', err instanceof Error ? err.message : String(err), { accountId });
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'check_video_tools',
+  'Check FFmpeg/FFprobe paths, output folders, and studio capabilities (recording, voiceover, VFX, editing).',
+  {},
+  async () => {
+    try {
+      const status = await checkVideoTools();
+      return okJson(status);
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'list_recent_activity',
+  'Read recent events logged by YouAndTik (MCP calls, recordings, renders, VFX, audio, and uploads).',
+  {
+    limit: z.number().int().min(1).max(200).default(40),
+  },
+  async ({ limit }) => {
+    try {
+      return okJson({ events: readRecentEvents(limit) });
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+/* ---------------- 2. Recording & Analysis ---------------- */
+
+server.tool(
+  'list_capture_devices',
+  'List available cameras, microphones, virtual audio cables, and screen recording availability on this machine.',
+  {},
+  async () => {
+    try {
+      return okJson(await listCaptureDevices());
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'record_media',
+  'Record the desktop screen, a specific window/region, webcam, microphone, or screen + webcam Picture-in-Picture + mic. Pass durationSec to auto-stop and return the finished MP4/M4A, or omit durationSec with action="start" then call action="stop" later.',
+  {
+    action: z.enum(['start', 'stop', 'status']).default('start'),
+    recordingId: z.string().optional().describe('Used for action="stop"'),
+    mode: z
+      .enum(['screen', 'screen_with_audio', 'screen_webcam_pip', 'camera', 'audio_only'])
+      .default('screen_with_audio'),
+    durationSec: z.number().positive().max(3600).optional().describe('Auto-stop after N seconds and wait for completed file'),
+    fps: z.number().int().min(10).max(60).optional(),
+    audioDevice: z.string().optional().describe('Exact microphone device name from list_capture_devices'),
+    videoDevice: z.string().optional().describe('Exact webcam device name from list_capture_devices'),
+    windowTitle: z.string().optional().describe('Optional Windows window title to capture instead of full screen'),
+    region: z
+      .object({ x: z.number().int().min(0), y: z.number().int().min(0), width: z.number().int().min(64), height: z.number().int().min(64) })
+      .optional(),
+    pipCorner: z.enum(['bottom_right', 'bottom_left', 'top_right', 'top_left']).optional(),
+    pipWidthPx: z.number().int().min(160).max(640).optional(),
+    showCursor: z.boolean().optional(),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      if (params.action === 'status') {
+        return okJson({ activeRecordings: getRecordingStatus() });
+      }
+      if (params.action === 'stop') {
+        return okJson(await stopRecording(params.recordingId));
+      }
+      return okJson(
+        await startOrRecordCapture({
+          mode: params.mode,
+          durationSec: params.durationSec,
+          fps: params.fps,
+          audioDevice: params.audioDevice,
+          videoDevice: params.videoDevice,
+          windowTitle: params.windowTitle,
+          region: params.region,
+          pipCorner: params.pipCorner,
+          pipWidthPx: params.pipWidthPx,
+          showCursor: params.showCursor,
+          outputFileName: params.outputFileName,
+          outputPath: params.outputPath,
+        })
+      );
+    } catch (err) {
+      logEvent('error', 'record', 'record_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'detect_silence',
+  'Analyze a video or audio recording for dead air and pauses using FFmpeg silencedetect. Returns silent segments, speech keep-segments, and total seconds removable by jump cuts.',
+  {
+    filePath: z.string().describe('Absolute path to the video or audio file'),
+    thresholdDb: z.number().min(-60).max(-5).default(-32),
+    minSilenceSec: z.number().min(0.15).max(10).default(0.45),
+    paddingSec: z.number().min(0).max(0.5).default(0.08),
+  },
+  async ({ filePath, thresholdDb, minSilenceSec, paddingSec }) => {
+    try {
+      return okJson(await detectSilence(filePath, thresholdDb, minSilenceSec, paddingSec));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'extract_frames',
+  'Extract PNG keyframes and an optional tiled contact sheet from a video so you can visually inspect cuts, framing, captions, and VFX before publishing.',
+  {
+    videoPath: z.string().describe('Absolute path to the video'),
+    count: z.number().int().min(1).max(12).default(6),
+    timestampsSec: z.array(z.number().min(0)).optional(),
+    createContactSheet: z.boolean().default(true),
+  },
+  async (params) => {
+    try {
+      return okJson(await extractFrames(params));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+/* ---------------- 3. Audio & Voice Studio ---------------- */
+
+server.tool(
+  'list_voices',
+  'List realistic neural TTS voices (edge-tts) and local Windows SAPI fallback voices for narration.',
+  {
+    localeFilter: z.string().optional().describe('Optional locale prefix e.g. "en-US", "en-GB", "es"'),
+  },
+  async ({ localeFilter }) => {
+    try {
+      return okJson(await listVoices(localeFilter));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'generate_voiceover',
+  'Create a natural neural AI voiceover MP3 from a script AND save exact millisecond word-by-word timestamps (.words.json) for perfectly synced animated TikTok/Shorts captions.',
+  {
+    text: z.string().min(1).describe('Narration script to speak'),
+    voice: z.string().optional().describe('e.g. "en-US-AndrewMultilingualNeural", "en-US-AvaMultilingualNeural", "en-US-BrianMultilingualNeural"'),
+    rate: z.string().optional().describe('Speed adjustment e.g. "+10%", "-5%"'),
+    pitch: z.string().optional().describe('Pitch adjustment e.g. "+2Hz", "-4Hz"'),
+    volume: z.string().optional(),
+    engine: z.enum(['auto', 'edge-tts', 'windows-sapi']).default('auto'),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await generateVoiceover(params));
+    } catch (err) {
+      logEvent('error', 'audio', 'tts_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'generate_audio',
+  'Generate copyright-free procedural stereo audio (44.1kHz WAV) with zero downloads: sound effects (whoosh, riser, impact_boom, bass_drop, glitch, pop, click, sparkle_chime, tape_stop, heartbeat, typing, camera_shutter, notification, sweep_up, sweep_down) OR background music (lofi_chill, synth_pulse, dark_ambient, trap_beat, upbeat_electronic, cinematic_drone, tension_build).',
+  {
+    kind: z.enum(['sfx', 'music']),
+    preset: z.enum([
+      'whoosh',
+      'riser',
+      'impact_boom',
+      'bass_drop',
+      'glitch',
+      'pop',
+      'click',
+      'sparkle_chime',
+      'tape_stop',
+      'heartbeat',
+      'typing',
+      'camera_shutter',
+      'notification',
+      'sweep_up',
+      'sweep_down',
+      'lofi_chill',
+      'synth_pulse',
+      'dark_ambient',
+      'trap_beat',
+      'upbeat_electronic',
+      'cinematic_drone',
+      'tension_build',
+    ]),
+    durationSec: z.number().min(0.15).max(180).optional(),
+    bpm: z.number().min(60).max(180).optional(),
+    intensity: z.number().min(0.2).max(1.5).optional(),
+    rootMidi: z.number().int().min(36).max(76).optional(),
+    seed: z.number().int().optional(),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await generateProceduralAudio(params));
+    } catch (err) {
+      logEvent('error', 'audio', 'audio_gen_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'mix_audio_tracks',
+  'Mix voiceover, background music, and timed SFX cues with automatic sidechain ducking (music dips whenever voice speaks), denoise, reverb, speed, fades, and EBU R128 loudness normalization (-14 LUFS for YouTube/TikTok).',
+  {
+    tracks: z.array(
+      z.object({
+        path: z.string(),
+        role: z.enum(['voice', 'music', 'sfx', 'bed']).optional(),
+        startSec: z.number().min(0).optional(),
+        volume: z.number().min(0).max(3).optional(),
+        fadeInSec: z.number().min(0).optional(),
+        fadeOutSec: z.number().min(0).optional(),
+        loop: z.boolean().optional(),
+        speed: z.number().min(0.5).max(2).optional(),
+        denoise: z.boolean().optional(),
+        reverb: z.boolean().optional(),
+      })
+    ),
+    durationSec: z.number().positive().optional(),
+    duckMusicUnderVoice: z.boolean().default(true),
+    normalizeLufs: z.boolean().default(true),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await mixAudioTracks(params));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'extract_audio',
+  'Extract the audio track from any video file as WAV, MP3, or M4A.',
+  {
+    videoPath: z.string(),
+    format: z.enum(['wav', 'mp3', 'm4a']).default('wav'),
+    outputPath: z.string().optional(),
+  },
+  async ({ videoPath, format, outputPath }) => {
+    try {
+      return okJson(await extractAudioFromVideo(videoPath, format, outputPath));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+/* ---------------- 4. VFX, Animations & Thumbnails ---------------- */
+
+server.tool(
+  'create_vfx_animation',
+  'Render a REAL alpha-transparent VFX overlay or standalone motion-graphic animation using your default Chromium browser. Use built-in presets (subscribe_callout, lower_third, title_card, countdown, particles_burst, embers_float, speed_lines, shockwave_ring, glitch_bars) OR set preset="custom_html" and author ANY custom HTML/CSS/SVG/Canvas animation exposing window.__setTime(tSec, frame, totalFrames)!',
+  {
+    preset: z.enum([
+      'subscribe_callout',
+      'lower_third',
+      'title_card',
+      'countdown',
+      'particles_burst',
+      'embers_float',
+      'speed_lines',
+      'shockwave_ring',
+      'glitch_bars',
+      'custom_html',
+    ]),
+    durationSec: z.number().min(0.4).max(30).default(2.5),
+    fps: z.number().int().min(12).max(60).default(30),
+    width: z.number().int().min(128).max(3840).default(1080),
+    height: z.number().int().min(128).max(3840).default(1920),
+    outputFormat: z.enum(['webm_alpha', 'mov_alpha', 'mp4']).default('webm_alpha'),
+    backgroundColor: z.string().optional(),
+    title: z.string().optional(),
+    subtitle: z.string().optional(),
+    handle: z.string().optional(),
+    accentColor: z.string().optional(),
+    customHtml: z
+      .string()
+      .optional()
+      .describe('Full HTML document with CSS/SVG/Canvas that defines window.__setTime = (tSec, frame, totalFrames) => { ... } for deterministic frame-accurate rendering.'),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await createVfxAnimation(params));
+    } catch (err) {
+      logEvent('error', 'vfx', 'vfx_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'generate_captions_file',
+  'Generate a styled animated SubStation Alpha (.ass) caption file (hormozi_pop, karaoke_fill, neon_glow, clean_minimal, typewriter, comic_slam, cinema_sub) from word timestamps, SRT, segments, or script text.',
+  {
+    captions: captionOptionsSchema,
+    width: z.number().int().default(1080),
+    height: z.number().int().default(1920),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async ({ captions, width, height, outputFileName, outputPath }) => {
+    try {
+      const dest = outputPath
+        ? path.resolve(outputPath)
+        : path.join(getStudioSubdir('vfx'), safeFileName(outputFileName || `captions-${Date.now()}.ass`, '.ass'));
+      const result = buildAssCaptions(captions, width, height, dest);
+      if (!result) throw new Error('No caption text/timestamps provided.');
+      return okJson({ assPath: result, style: captions.style, width, height });
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'create_thumbnail',
+  'Generate a crisp 1280x720 YouTube thumbnail PNG from a video frame (or custom image/gradient) with bold outlined title, badge pill, subtitle, vignette, and contrast boost.',
+  {
+    videoPath: z.string().optional().describe('Extract background frame from this video'),
+    frameTimeSec: z.number().min(0).optional(),
+    imagePath: z.string().optional().describe('Custom background image'),
+    title: z.string().min(1).max(80),
+    subtitle: z.string().max(100).optional(),
+    badgeText: z.string().max(24).optional(),
+    accentColor: z.string().optional(),
+    backgroundColor: z.string().optional(),
+    layout: z.enum(['left_bold', 'center_impact', 'split_contrast']).default('left_bold'),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await createThumbnail(params));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+/* ---------------- 5. Full Video Studio & Editor ---------------- */
+
+server.tool(
+  'edit_video',
+  'Full non-destructive timeline video editor: accepts any recorded video(s), images, and/or color cards, auto-cuts silence/dead air (jump cuts), trims, speeds/reverses/crops/flips/rotates, reframes to 9:16/16:9/1:1/4:5 (crop_center, blur_background, fit_pad), joins with 17 xfade transitions, color-grades (9 presets + sliders + grain + vignette), applies timed VFX (zoom_punch, camera_shake, rgb_glitch, flash_white, flash_black, blur_soft, glow_bloom, motion_trail), composites alpha VFX overlays & webcam PiP (with optional green-screen chromaKey + blend modes), burns animated ASS captions, adds retention progress bar & live audio waveform, mixes voiceover + ducked music + SFX cues with -14 LUFS loudness normalization!',
+  {
+    clips: z.array(
+      z.object({
+        path: z.string().optional().describe('Path to video or image (omit for solid color card)'),
+        durationSec: z.number().positive().optional(),
+        backgroundColor: z.string().optional(),
+        startSec: z.number().min(0).optional(),
+        endSec: z.number().positive().optional(),
+        speed: z.number().min(0.25).max(4).optional(),
+        reverse: z.boolean().optional(),
+        flipH: z.boolean().optional(),
+        flipV: z.boolean().optional(),
+        rotateDeg: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]).optional(),
+        mute: z.boolean().optional(),
+        volume: z.number().min(0).max(3).optional(),
+        kenBurns: z.boolean().optional(),
+        crop: z
+          .object({ x: z.number().int().min(0), y: z.number().int().min(0), width: z.number().int().min(16), height: z.number().int().min(16) })
+          .optional(),
+        removeSilence: z
+          .union([
+            z.boolean(),
+            z.object({
+              thresholdDb: z.number().optional(),
+              minSilenceSec: z.number().optional(),
+              paddingSec: z.number().optional(),
+            }),
+          ])
+          .optional()
+          .describe('Auto-detect and jump-cut dead air out of this clip'),
+        transitionOut: z
+          .enum([
+            'none',
+            'fade',
+            'fadeblack',
+            'fadewhite',
+            'wipeleft',
+            'wiperight',
+            'wipeup',
+            'wipedown',
+            'slideleft',
+            'slideright',
+            'circleopen',
+            'circleclose',
+            'pixelize',
+            'radial',
+            'smoothleft',
+            'zoomin',
+            'dissolve',
+            'hblur',
+          ])
+          .optional(),
+        transitionDurationSec: z.number().min(0.15).max(1.5).optional(),
+      })
+    ),
+    format: z.enum(['vertical_9x16', 'landscape_16x9', 'square_1x1', 'portrait_4x5', 'custom']).default('vertical_9x16'),
+    width: z.number().int().optional(),
+    height: z.number().int().optional(),
+    fps: z.number().int().min(15).max(60).default(30),
+    fitMode: z.enum(['crop_center', 'blur_background', 'fit_pad']).default('crop_center'),
+    padColor: z.string().optional(),
+    colorGrade: z
+      .enum([
+        'none',
+        'cinematic_teal_orange',
+        'moody_dark',
+        'crisp_bright',
+        'vintage_film',
+        'warm_golden',
+        'cyberpunk_neon',
+        'noir_bw',
+        'pastel_soft',
+        'high_contrast_punch',
+      ])
+      .default('none'),
+    brightness: z.number().min(-0.5).max(0.5).optional(),
+    contrast: z.number().min(0.5).max(2).optional(),
+    saturation: z.number().min(0).max(3).optional(),
+    gamma: z.number().min(0.5).max(2).optional(),
+    sharpness: z.number().min(0).max(2).optional(),
+    vignette: z.boolean().optional(),
+    filmGrain: z.number().min(0).max(40).optional(),
+    vfxEvents: z
+      .array(
+        z.object({
+          type: z.enum([
+            'zoom_punch',
+            'camera_shake',
+            'rgb_glitch',
+            'flash_white',
+            'flash_black',
+            'blur_soft',
+            'glow_bloom',
+            'motion_trail',
+          ]),
+          startSec: z.number().min(0),
+          endSec: z.number().positive(),
+          intensity: z.number().min(0.2).max(2).optional(),
+        })
+      )
+      .optional(),
+    overlays: z
+      .array(
+        z.object({
+          path: z.string(),
+          startSec: z.number().min(0).optional(),
+          endSec: z.number().positive().optional(),
+          x: z.union([z.number(), z.string()]).optional(),
+          y: z.union([z.number(), z.string()]).optional(),
+          width: z.number().int().optional(),
+          height: z.number().int().optional(),
+          opacity: z.number().min(0).max(1).optional(),
+          chromaKey: z
+            .object({
+              color: z.string().optional(),
+              similarity: z.number().optional(),
+              blend: z.number().optional(),
+            })
+            .optional(),
+          blendMode: z.enum(['normal', 'screen', 'add', 'multiply', 'overlay']).optional(),
+          loop: z.boolean().optional(),
+        })
+      )
+      .optional(),
+    captions: captionOptionsSchema.optional(),
+    progressBar: z
+      .object({
+        enabled: z.boolean(),
+        color: z.string().optional(),
+        heightPx: z.number().int().optional(),
+        position: z.enum(['top', 'bottom']).optional(),
+      })
+      .optional(),
+    waveform: z
+      .object({
+        enabled: z.boolean(),
+        color: z.string().optional(),
+        heightPx: z.number().int().optional(),
+        position: z.enum(['top', 'bottom', 'center']).optional(),
+        mode: z.enum(['line', 'p2p', 'cline']).optional(),
+      })
+      .optional(),
+    voiceoverPath: z.string().optional(),
+    voiceoverVolume: z.number().optional(),
+    musicPath: z.string().optional(),
+    musicVolume: z.number().optional(),
+    musicLoop: z.boolean().optional(),
+    duckMusic: z.boolean().optional(),
+    sfxEvents: z
+      .array(z.object({ path: z.string(), atSec: z.number().min(0), volume: z.number().optional() }))
+      .optional(),
+    denoiseOriginalAudio: z.boolean().optional(),
+    normalizeAudio: z.boolean().optional(),
+    quality: z.enum(['draft_fast', 'shorts_tiktok', 'youtube_1080p', 'youtube_4k', 'high_bitrate']).default('shorts_tiktok'),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await editVideo(params));
+    } catch (err) {
+      logEvent('error', 'video', 'edit_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'create_video',
+  'Quick storyboard video creator for simple text/image slideshows or basic trim/resize. For full editing, transitions, VFX, animated captions, color grading, overlays, and audio mixing, use edit_video.',
+  {
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+    format: z.enum(['vertical_9x16', 'landscape_16x9', 'square_1x1']).default('vertical_9x16'),
+    fps: z.number().int().min(15).max(60).default(30),
+    sourceVideoPath: z.string().optional(),
+    trimStartSec: z.number().min(0).optional(),
+    trimDurationSec: z.number().positive().optional(),
+    overlayText: z.string().optional(),
+    audioPath: z.string().optional(),
+    scenes: z
+      .array(
+        z.object({
+          imagePath: z.string().optional(),
+          durationSec: z.number().min(1).max(120),
+          text: z.string().optional(),
+          subtext: z.string().optional(),
+          backgroundColor: z.string().optional(),
+          textColor: z.string().optional(),
+          zoom: z.boolean().optional(),
+        })
+      )
+      .optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await createVideo(params));
+    } catch (err) {
+      logEvent('error', 'video', 'create_video', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'inspect_video',
+  'Inspect a local video file with FFprobe to check duration, resolution, codecs, fps, file size, and YouTube/Shorts/TikTok compatibility.',
+  {
+    filePath: z.string().describe('Absolute path to the video file'),
+  },
+  async ({ filePath }) => {
+    try {
+      return okJson(await inspectVideo(filePath));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+/* ---------------- 6. Publishing ---------------- */
+
+server.tool(
+  'upload_youtube_video',
+  'Upload a video to a connected YouTube account (uses your saved browser session by default, or YouTube Data API v3 for OAuth accounts). Requires AI posting enabled in YouAndTik Management.',
+  {
+    accountId: z.string().optional(),
+    filePath: z.string(),
+    title: z.string().min(1).max(100),
+    description: z.string().max(5000).optional(),
+    tags: z.array(z.string()).max(50).optional(),
+    categoryId: z.string().optional(),
+    privacyStatus: z.enum(['private', 'unlisted', 'public']).optional(),
+    madeForKids: z.boolean().optional(),
+    thumbnailPath: z.string().optional(),
+    publishAt: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      const target = resolveAccount('youtube', params.accountId);
+      const result =
+        (target.authType ?? 'oauth') === 'browser_session'
+          ? await uploadYouTubeViaBrowser(params)
+          : await uploadYouTubeVideo(params);
+      return okJson(result);
+    } catch (err) {
+      logEvent('error', 'mcp', 'upload_youtube_video', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'query_tiktok_creator_info',
+  'Query live creator posting capabilities, allowed privacy levels, and max video duration for an OAuth-connected TikTok account.',
+  {
+    accountId: z.string().optional(),
+  },
+  async ({ accountId }) => {
+    try {
+      return okJson(await queryTikTokCreatorInfo(accountId));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'upload_tiktok_video',
+  'Upload an MP4 video to a connected TikTok account (uses your saved browser session by default, or TikTok Content Posting API v2 for OAuth accounts). Requires AI posting enabled in YouAndTik Management.',
+  {
+    accountId: z.string().optional(),
+    filePath: z.string(),
+    mode: z.enum(['inbox_draft', 'direct_post']).optional(),
+    title: z.string().max(2200).optional(),
+    privacyLevel: z
+      .enum(['SELF_ONLY', 'MUTUAL_FOLLOW_FRIENDS', 'FOLLOWER_OF_CREATOR', 'PUBLIC_TO_EVERYONE'])
+      .optional(),
+    disableComment: z.boolean().optional(),
+    disableDuet: z.boolean().optional(),
+    disableStitch: z.boolean().optional(),
+    videoCoverTimestampMs: z.number().int().min(0).optional(),
+    pollStatus: z.boolean().optional(),
+  },
+  async (params) => {
+    try {
+      const target = resolveAccount('tiktok', params.accountId);
+      const result =
+        (target.authType ?? 'oauth') === 'browser_session'
+          ? await uploadTikTokViaBrowser(params)
+          : await uploadTikTokVideo(params);
+      return okJson(result);
+    } catch (err) {
+      logEvent('error', 'mcp', 'upload_tiktok_video', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'check_tiktok_publish_status',
+  'Check the processing/publish status of a TikTok API upload by its publish_id.',
+  {
+    accountId: z.string().optional(),
+    publishId: z.string(),
+  },
+  async ({ accountId, publishId }) => {
+    try {
+      return okJson(await fetchTikTokPublishStatus(accountId, publishId));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.0 (23 tools).');
+}
+
+main().catch((err) => {
+  const msg = err instanceof Error ? err.stack || err.message : String(err);
+  logEvent('error', 'mcp', 'server_fatal', msg);
+  process.stderr.write(`[youandtik-mcp] Fatal error: ${msg}\n`);
+  process.exit(1);
+});
