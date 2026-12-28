@@ -39,6 +39,12 @@ import {
   updateSettings,
 } from './core/store.js';
 import { getRecordingStatus } from './core/recorder.js';
+import {
+  checkForUpdates,
+  getCurrentAppVersion,
+  getUpdateDownloadState,
+  startUpdateInstall,
+} from './core/updater.js';
 import { resolvePython, runCommand } from './core/media-bin.js';
 import { checkVideoTools, type VideoToolsStatus } from './core/video.js';
 import type { ActivityEvent, AppSettings, Platform } from './core/types.js';
@@ -255,6 +261,7 @@ const server = http.createServer(async (req, res) => {
       const { videoTools, voiceEngineReady } = await getCachedStudioChecks(force);
       sendJson(res, 200, {
         bridgeOnline: true,
+        appVersion: getCurrentAppVersion(),
         uptimeMs: Date.now() - startedAt,
         pid: process.pid,
         port: PORT,
@@ -465,6 +472,24 @@ const server = http.createServer(async (req, res) => {
       req.on('close', () => {
         sseClients.delete(res);
       });
+      return;
+    }
+
+    if (pathname === '/api/update/check' && req.method === 'GET') {
+      const force = url.searchParams.get('force') === '1';
+      const result = await checkForUpdates({ force });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (pathname === '/api/update/status' && req.method === 'GET') {
+      sendJson(res, 200, getUpdateDownloadState());
+      return;
+    }
+
+    if (pathname === '/api/update/install' && req.method === 'POST') {
+      const state = await startUpdateInstall();
+      sendJson(res, 200, state);
       return;
     }
 

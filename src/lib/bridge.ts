@@ -10,12 +10,15 @@ import type {
   OAuthFlowState,
   Platform,
   PublicAccount,
+  UpdateCheckResult,
+  UpdateDownloadState,
 } from '../types';
 
 export interface BridgeInfo {
   url: string;
   port: number;
   token: string;
+  appVersion?: string;
   error: string | null;
 }
 
@@ -56,6 +59,12 @@ export async function openExternalUrl(url: string): Promise<void> {
     await openUrl(url);
   } else {
     window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
+export async function quitDesktopApp(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('quit_app');
   }
 }
 
@@ -168,6 +177,10 @@ export const bridgeApi = {
   getEvents: (limit = 150) => apiFetch<{ events: ActivityEvent[] }>(`/api/events?limit=${limit}`),
   clearEvents: () => apiFetch<{ ok: boolean }>('/api/events', { method: 'DELETE' }),
   runMcpSelfTest: () => apiFetch<McpSelfTestResult>('/api/mcp/selftest', { method: 'POST' }),
+  checkForUpdates: (force = false) =>
+    apiFetch<UpdateCheckResult>(force ? '/api/update/check?force=1' : '/api/update/check'),
+  getUpdateStatus: () => apiFetch<UpdateDownloadState>('/api/update/status'),
+  installUpdate: () => apiFetch<UpdateDownloadState>('/api/update/install', { method: 'POST' }),
   getEventsStreamUrl: async () => {
     const info = await getBridgeInfo();
     const q = info.token ? `?token=${encodeURIComponent(info.token)}` : '';

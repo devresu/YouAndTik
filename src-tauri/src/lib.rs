@@ -11,10 +11,12 @@ use std::os::windows::process::CommandExt;
 const DEFAULT_PORT: u16 = 47321;
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BridgeInfo {
     pub url: String,
     pub port: u16,
     pub token: String,
+    pub app_version: String,
     pub error: Option<String>,
 }
 
@@ -78,6 +80,7 @@ fn spawn_bridge(port: u16, token: &str) -> Result<Child, String> {
     cmd.arg(&script)
         .env("YOUANDTIK_BRIDGE_PORT", port.to_string())
         .env("YOUANDTIK_BRIDGE_TOKEN", token)
+        .env("YOUANDTIK_APP_VERSION", env!("CARGO_PKG_VERSION"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -111,6 +114,11 @@ fn restart_bridge(state: State<'_, BridgeState>) -> Result<BridgeInfo, String> {
     Ok(next)
 }
 
+#[tauri::command]
+fn quit_app(app_handle: tauri::AppHandle) {
+    app_handle.exit(0);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let port = std::env::var("YOUANDTIK_BRIDGE_PORT")
@@ -129,6 +137,7 @@ pub fn run() {
             url: format!("http://127.0.0.1:{}", port),
             port,
             token,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             error,
         },
         child: Mutex::new(child),
@@ -137,7 +146,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_bridge_info, restart_bridge])
+        .invoke_handler(tauri::generate_handler![get_bridge_info, restart_bridge, quit_app])
         .build(tauri::generate_context!())
         .expect("error while building YouAndTik");
 

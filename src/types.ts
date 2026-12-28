@@ -86,6 +86,7 @@ export interface ActiveRecordingInfo {
 
 export interface BridgeStatus {
   bridgeOnline: boolean;
+  appVersion?: string;
   uptimeMs: number;
   pid: number;
   port: number;
@@ -150,4 +151,40 @@ export interface McpSelfTestResult {
   serverInfo?: { name?: string; version?: string };
   tools: string[];
   error?: string;
+}
+
+export interface UpdateAssetInfo {
+  name: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  sha256?: string;
+}
+
+export interface UpdateCheckResult {
+  repo: string;
+  currentVersion: string;
+  latestTag?: string;
+  latestVersion?: string;
+  matches: boolean;
+  updateAvailable: boolean;
+  isAhead: boolean;
+  releaseName?: string;
+  releaseNotes?: string;
+  releaseUrl: string;
+  publishedAt?: string;
+  asset?: UpdateAssetInfo;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface UpdateDownloadState {
+  phase: 'idle' | 'downloading' | 'verifying' | 'launched' | 'error';
+  targetVersion?: string;
+  assetName?: string;
+  bytesDownloaded: number;
+  totalBytes: number;
+  percent: number;
+  installerPath?: string;
+  error?: string;
+  shouldQuitApp: boolean;
 }
