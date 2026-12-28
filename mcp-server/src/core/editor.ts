@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { analyzeAudioBeats } from './beats.js';
 import { mixAudioTracks, type MixAudioTrack } from './audio.js';
 import {
   escapeFilterPath,
@@ -18,6 +19,7 @@ import { inspectVideo, type VideoInspection } from './video.js';
 
 export type ColorGradePreset =
   | 'none'
+  | 'auto_enhance'
   | 'cinematic_teal_orange'
   | 'moody_dark'
   | 'crisp_bright'
@@ -25,6 +27,9 @@ export type ColorGradePreset =
   | 'warm_golden'
   | 'cyberpunk_neon'
   | 'noir_bw'
+  | 'duotone_bw_red'
+  | 'sunset_glow'
+  | 'arctic_cool'
   | 'pastel_soft'
   | 'high_contrast_punch';
 
@@ -77,9 +82,40 @@ export interface TimelineOverlay {
   width?: number;
   height?: number;
   opacity?: number; // 0..1
+  motion?: 'none' | 'slide_in_left' | 'slide_in_right' | 'slide_in_bottom' | 'float_bob';
   chromaKey?: { color?: string; similarity?: number; blend?: number };
   blendMode?: 'normal' | 'screen' | 'add' | 'multiply' | 'overlay';
   loop?: boolean;
+}
+
+export interface PrivacyBlurRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  startSec?: number;
+  endSec?: number;
+  sigma?: number; // blur strength (default 20)
+}
+
+export interface SpotlightRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  startSec?: number;
+  endSec?: number;
+  dim?: number; // darkness around spotlight 0.1..0.9
+  borderColor?: string;
+}
+
+export interface AutoBeatSyncConfig {
+  audioPath?: string; // defaults to musicPath
+  effect: 'zoom_punch' | 'flash_white' | 'camera_shake' | 'rgb_glitch';
+  strongDropsOnly?: boolean;
+  pulseDurationSec?: number;
+  intensity?: number;
+  maxHits?: number;
 }
 
 export interface TimedVfxEvent {
@@ -113,6 +149,10 @@ export interface EditVideoInput {
   sharpness?: number; // 0..2.0
   vignette?: boolean;
   filmGrain?: number; // 0..40
+  anamorphicBars?: boolean; // 2.39:1 cinema letterbox bars
+  privacyBlurs?: PrivacyBlurRegion[];
+  spotlights?: SpotlightRegion[];
+  autoBeatSync?: AutoBeatSyncConfig;
   vfxEvents?: TimedVfxEvent[];
   overlays?: TimelineOverlay[];
   captions?: CaptionOptions;
@@ -189,6 +229,9 @@ function buildFitFilter(
 function buildColorGradeFilter(input: EditVideoInput): string[] {
   const f: string[] = [];
   switch (input.colorGrade ?? 'none') {
+    case 'auto_enhance':
+      f.push('eq=contrast=1.08:saturation=1.14:brightness=0.02:gamma=1.03', 'unsharp=5:5:0.65:5:5:0.0');
+      break;
     case 'cinematic_teal_orange':
       f.push('eq=contrast=1.12:saturation=1.18:brightness=-0.02', 'colorbalance=rs=-0.07:gs=-0.02:bs=0.10:rh=0.10:gh=0.02:bh=-0.08');
       break;
@@ -209,6 +252,15 @@ function buildColorGradeFilter(input: EditVideoInput): string[] {
       break;
     case 'noir_bw':
       f.push('hue=s=0', 'eq=contrast=1.35:brightness=-0.04', 'curves=all=0/0 0.3/0.22 0.7/0.78 1/1');
+      break;
+    case 'duotone_bw_red':
+      f.push('hue=s=0', 'eq=contrast=1.28', 'colorbalance=rs=0.22:gs=-0.08:bs=-0.08:rh=0.25:gh=-0.08:bh=-0.08');
+      break;
+    case 'sunset_glow':
+      f.push('eq=contrast=1.10:saturation=1.28:brightness=0.02', 'colorbalance=rs=0.16:gs=-0.02:bs=-0.12:rh=0.18:gh=0.02:bh=-0.14');
+      break;
+    case 'arctic_cool':
+      f.push('eq=contrast=1.08:saturation=0.92:brightness=0.03', 'colorbalance=rs=-0.09:gs=0.02:bs=0.14:rh=-0.06:gh=0.04:bh=0.12');
       break;
     case 'pastel_soft':
       f.push('eq=contrast=0.92:saturation=0.88:brightness=0.06', 'curves=all=0/0.05 1/0.98');
@@ -632,13 +684,81 @@ export async function editVideo(input: EditVideoInput): Promise<{
       overlayInputs.push({ idx: nextInputIdx++, ov, isImage });
     }
 
+    // Expand optional autoBeatSync into real timed VFX punches synced to detected beats/drops!
+    const combinedVfxEvents: TimedVfxEvent[] = [...(input.vfxEvents ?? [])];
+    if (input.autoBeatSync) {
+      const beatSource = input.autoBeatSync.audioPath || input.musicPath;
+      if (beatSource && fs.existsSync(path.resolve(beatSource))) {
+        const analysis = await analyzeAudioBeats(beatSource, { fps, maxDurationSec: totalDur + 1 });
+        const rawTimes = input.autoBeatSync.strongDropsOnly && analysis.strongDropsSec.length > 0
+          ? analysis.strongDropsSec
+          : analysis.beatTimesSec;
+        const hits = rawTimes.filter((t) => t < totalDur - 0.1).slice(0, input.autoBeatSync.maxHits ?? 18);
+        const pulse = Math.max(0.08, Math.min(0.45, input.autoBeatSync.pulseDurationSec ?? 0.16));
+        for (const ht of hits) {
+          combinedVfxEvents.push({
+            type: input.autoBeatSync.effect,
+            startSec: ht,
+            endSec: Math.min(totalDur, ht + pulse),
+            intensity: input.autoBeatSync.intensity ?? 0.9,
+          });
+        }
+      }
+    }
+
     const fcParts: string[] = [];
-    const baseFilters = [...buildColorGradeFilter(input), ...buildTimedVfxFilters(input.vfxEvents ?? [], width, height, fps)];
+    const baseFilters = [...buildColorGradeFilter(input), ...buildTimedVfxFilters(combinedVfxEvents, width, height, fps)];
     let vLabel = 'vbase';
     if (baseFilters.length > 0) {
       fcParts.push(`[0:v]${baseFilters.join(',')}[${vLabel}]`);
     } else {
       fcParts.push(`[0:v]null[${vLabel}]`);
+    }
+
+    // Privacy blur regions (redacts passwords, emails, API keys, faces)
+    for (let i = 0; i < (input.privacyBlurs ?? []).length; i++) {
+      const b = input.privacyBlurs![i];
+      const bx = Math.max(0, Math.min(width - 16, Math.round(b.x)));
+      const by = Math.max(0, Math.min(height - 16, Math.round(b.y)));
+      const bw = Math.max(16, Math.min(width - bx, Math.round(b.width)));
+      const bh = Math.max(16, Math.min(height - by, Math.round(b.height)));
+      const sigma = Math.max(4, Math.min(40, Math.round(b.sigma ?? 20)));
+      const en =
+        b.startSec !== undefined || b.endSec !== undefined
+          ? `:enable='between(t,${(b.startSec ?? 0).toFixed(3)},${(b.endSec ?? totalDur).toFixed(3)})'`
+          : '';
+      const mainCopy = `bm${i}`;
+      const blurSrc = `bs${i}`;
+      const blurDone = `bd${i}`;
+      const nextLbl = `vbl${i}`;
+      fcParts.push(`[${vLabel}]split=2[${mainCopy}][${blurSrc}]`);
+      fcParts.push(`[${blurSrc}]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}[${blurDone}]`);
+      fcParts.push(`[${mainCopy}][${blurDone}]overlay=${bx}:${by}${en}[${nextLbl}]`);
+      vLabel = nextLbl;
+    }
+
+    // Spotlight regions (dims around target box with optional crisp border)
+    for (let i = 0; i < (input.spotlights ?? []).length; i++) {
+      const sp = input.spotlights![i];
+      const sx = Math.max(0, Math.min(width - 16, Math.round(sp.x)));
+      const sy = Math.max(0, Math.min(height - 16, Math.round(sp.y)));
+      const sw = Math.max(16, Math.min(width - sx, Math.round(sp.width)));
+      const sh = Math.max(16, Math.min(height - sy, Math.round(sp.height)));
+      const dim = Math.max(0.1, Math.min(0.9, sp.dim ?? 0.6));
+      const border = sanitizeHexColor(sp.borderColor, '#FFE500').replace('#', '0x');
+      const en =
+        sp.startSec !== undefined || sp.endSec !== undefined
+          ? `:enable='between(t,${(sp.startSec ?? 0).toFixed(3)},${(sp.endSec ?? totalDur).toFixed(3)})'`
+          : '';
+      const nextLbl = `vsp${i}`;
+      const boxes: string[] = [];
+      if (sy > 0) boxes.push(`drawbox=x=0:y=0:w=${width}:h=${sy}:color=black@${dim}:t=fill${en}`);
+      if (sy + sh < height) boxes.push(`drawbox=x=0:y=${sy + sh}:w=${width}:h=${height - sy - sh}:color=black@${dim}:t=fill${en}`);
+      if (sx > 0) boxes.push(`drawbox=x=0:y=${sy}:w=${sx}:h=${sh}:color=black@${dim}:t=fill${en}`);
+      if (sx + sw < width) boxes.push(`drawbox=x=${sx + sw}:y=${sy}:w=${width - sx - sw}:h=${sh}:color=black@${dim}:t=fill${en}`);
+      boxes.push(`drawbox=x=${sx}:y=${sy}:w=${sw}:h=${sh}:color=${border}@0.95:t=5${en}`);
+      fcParts.push(`[${vLabel}]${boxes.join(',')}[${nextLbl}]`);
+      vLabel = nextLbl;
     }
 
     // Composite each overlay (supports alpha WebM/MOV, looped static images, chromaKey green screen, opacity, timed window!)
@@ -666,8 +786,21 @@ export async function editVideo(input: EditVideoInput): Promise<{
         ov.startSec !== undefined || ov.endSec !== undefined
           ? `:enable='between(t,${(ov.startSec ?? 0).toFixed(3)},${(ov.endSec ?? totalDur).toFixed(3)})'`
           : '';
-      const x = ov.x ?? '(W-w)/2';
-      const y = ov.y ?? '(H-h)/2';
+      const baseX = ov.x ?? '(W-w)/2';
+      const baseY = ov.y ?? '(H-h)/2';
+      const st = ov.startSec ?? 0;
+      const x =
+        ov.motion === 'slide_in_left'
+          ? `if(lt(t-${st},0.45),-w+((${baseX})+w)*((t-${st})/0.45),${baseX})`
+          : ov.motion === 'slide_in_right'
+          ? `if(lt(t-${st},0.45),W-(W-(${baseX}))*((t-${st})/0.45),${baseX})`
+          : baseX;
+      const y =
+        ov.motion === 'slide_in_bottom'
+          ? `if(lt(t-${st},0.45),H-(H-(${baseY}))*((t-${st})/0.45),${baseY})`
+          : ov.motion === 'float_bob'
+          ? `(${baseY})+12*sin(t*3.2)`
+          : baseY;
 
       if (ov.blendMode && ov.blendMode !== 'normal') {
         const bm = ov.blendMode === 'add' ? 'addition' : ov.blendMode;
@@ -677,7 +810,7 @@ export async function editVideo(input: EditVideoInput): Promise<{
         fcParts.push(`[${ovPrep}]scale=${width}:${height},format=rgba[${ovScaled}]`);
         fcParts.push(`[${baseRgb}][${ovScaled}]blend=all_mode=${bm}:all_opacity=${ov.opacity ?? 1}:shortest=0${enableClause}[${nextLabel}]`);
       } else {
-        fcParts.push(`[${vLabel}][${ovPrep}]overlay=${x}:${y}:eof_action=pass${enableClause}[${nextLabel}]`);
+        fcParts.push(`[${vLabel}][${ovPrep}]overlay=x='${x}':y='${y}':eof_action=pass${enableClause}[${nextLabel}]`);
       }
       vLabel = nextLabel;
     }
@@ -706,6 +839,18 @@ export async function editVideo(input: EditVideoInput): Promise<{
       fcParts.push(`color=c=${barColor}:s=${width}x${barH}:d=${totalDur}:r=${fps}[pbar]`);
       fcParts.push(`[${vLabel}][pbar]overlay=x='-W+(W*t/${totalDur.toFixed(3)})':y=${barY}:shortest=1[vpbar]`);
       vLabel = 'vpbar';
+    }
+
+    // Cinema 2.39:1 anamorphic letterbox bars
+    if (input.anamorphicBars) {
+      const targetContentH = Math.round(width / 2.39);
+      const barH = Math.max(0, Math.floor((height - targetContentH) / 2));
+      if (barH > 12) {
+        fcParts.push(
+          `[${vLabel}]drawbox=x=0:y=0:w=${width}:h=${barH}:color=black:t=fill,drawbox=x=0:y=${height - barH}:w=${width}:h=${barH}:color=black:t=fill[vbars]`
+        );
+        vLabel = 'vbars';
+      }
     }
 
     // Burn in animated ASS captions

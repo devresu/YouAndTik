@@ -4,7 +4,7 @@ Turn **Claude Code**, **Claude Desktop**, and **Google Antigravity** into a comp
 
 Ships as:
 - **Universal AI Skill & Plugin** (compatible with **Claude Code** via `.claude-plugin/` + `skills/youandtik/SKILL.md` and **Google Antigravity** via `plugin.json` + `skills/youandtik/SKILL.md`).
-- **23-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
+- **27-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
 - **Monochrome Tauri v2 Desktop App** with **2 clean tabs**: **Console** (live SSE tool log, self-test, copyable agent configs) and **Management** (click **YouTube** or **TikTok** to sign straight into your account via your default browser — no OAuth API keys required).
 
 ---
@@ -43,9 +43,10 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 | **Voiceover** | `edge-tts` (Windows SAPI fallback) | Generates natural neural narration MP3 **plus exact millisecond word-by-word timestamps (`.words.json`)**. |
 | **Music & SFX** | Pure-Node 44.1 kHz Stereo WAV Synth | Synthesizes copyright-free audio instantaneously (no downloads): **15 SFX** (`whoosh`, `riser`, `impact_boom`, `bass_drop`, `glitch`, `pop`, `click`, `sparkle_chime`, `tape_stop`, `heartbeat`, `typing`, `camera_shutter`, `notification`, `sweep_up`, `sweep_down`) & **7 music styles** (`lofi_chill`, `synth_pulse`, `dark_ambient`, `trap_beat`, `upbeat_electronic`, `cinematic_drone`, `tension_build`). |
 | **Audio Mixing** | FFmpeg `sidechaincompress` + `loudnorm` | Auto-ducks background music whenever voice speaks, applies denoise/reverb/speed (`atempo` chains for `0.25x`–`4x`), fades, and normalizes loudness to **`-14 LUFS`** (YouTube/TikTok standard). |
-| **Custom VFX & Animations** | Default Chromium headless (`playwright-core`) | Renders **deterministic alpha-channel `.webm` / `.mov` overlays** (9 built-in presets like `subscribe_callout`, `lower_third`, `title_card`, `countdown`, `particles_burst`, `embers_float`, `speed_lines`, `shockwave_ring`, `glitch_bars`) **OR `custom_html`** where the AI writes any HTML/CSS/SVG/Canvas animation exposing `window.__setTime(tSec, frame, totalFrames)`. |
-| **Animated Captions** | `libass` (`.ass` subtitles) | Burns word-synced kinetic captions directly in FFmpeg: `hormozi_pop`, `karaoke_fill`, `neon_glow`, `clean_minimal`, `typewriter`, `comic_slam`, and `cinema_sub`, with platform safe zones. |
-| **Overlays & VFX FX** | FFmpeg `overlay` / `chromakey` / `rgbashift` / `zoompan` | Composites alpha VFX, looped static PNG logos, green-screen clips, blend modes (`screen`, `add`, `multiply`, `overlay`), timed `zoom_punch`, `camera_shake`, `rgb_glitch`, `flash_white`/`flash_black`, retention progress bars, and live audio waveforms. |
+| **Custom VFX, Shaders & Animations** | Default Chromium headless (`playwright-core` + WebGL) | Renders **deterministic alpha-channel `.webm` / `.mov` overlays** + 4-frame preview sheets: **19 built-in presets** (`subscribe_callout`, `lower_third`, `title_card`, `countdown`, `particles_burst`, `embers_float`, `speed_lines`, `shockwave_ring`, `glitch_bars`, `lightning_strike`, `lens_flare_sweep`, `audio_reactor`, `kinetic_hook`, `callout_arrow`, `chapter_card`, `animated_chart`, `confetti_cannon`, `matrix_rain`, `like_comment_share`), **real WebGL GLSL fragment shaders (`custom_shader`)**, **OR `custom_html`** with `window.YTVFX` auto-injected (easings, springs, keyframes, noise/fbm, 3D projection, lightning, lens flare, particles, kinetic text) and **real-time beat reactivity via `audioPath`**. |
+| **Beat Sync & Multi-Screen** | Pure-Node DSP + FFmpeg `overlay` | `analyze_audio_beats` extracts real 3-band energy (bass/mid/high), BPM, and drop timestamps for `autoBeatSync` punches/flashes/shakes/glitches and reactive VFX; `create_split_screen` builds `side_by_side`, `top_bottom`, `triple_stack`, and `grid_2x2` edits with labels. |
+| **Animated Captions & Exports** | `libass` (`.ass` subtitles) + SRT/VTT | Burns word-synced kinetic captions directly in FFmpeg (`hormozi_pop`, `karaoke_fill`, `neon_glow`, `clean_minimal`, `typewriter`, `comic_slam`, `cinema_sub`), exports `.srt`/`.vtt`/`.ass`, and generates valid YouTube description chapters. |
+| **Overlays, Masks & VFX FX** | FFmpeg `overlay` / `chromakey` / `rgbashift` / `zoompan` | Composites alpha VFX, looped static PNG logos with motion (`slide_in_left`/`right`/`bottom`, `float_bob`), green-screen clips, blend modes (`screen`, `add`, `multiply`, `overlay`), `privacyBlurs` (redact secrets/faces), `spotlights`, 13 color grades, `anamorphicBars` (2.39:1), progress bars, and live audio waveforms. |
 | **Visual QA & Thumbnail** | FFmpeg `xstack` + Chromium | Extracts PNG keyframes + tiled contact sheets so the AI can visually review its edit, and renders crisp **`1280x720` YouTube thumbnails** (`left_bold`, `center_impact`, `split_contrast`). |
 
 > You can also hand **any existing recording** (`.mp4`, `.mov`, `.mkv`, etc.) straight to the AI and ask it to cut dead air, reframe to vertical, add captions/music/VFX, create a thumbnail, and post it.
@@ -185,15 +186,15 @@ npm run tauri dev
 
 ---
 
-## All 23 MCP Tools
+## All 27 MCP Tools
 
 | Category | Tools |
 | --- | --- |
 | **Accounts & System** | `list_connected_accounts`, `get_account_status`, `check_video_tools`, `list_recent_activity` |
 | **Recording & Analysis** | `list_capture_devices`, `record_media`, `detect_silence`, `extract_frames` |
-| **Audio & Voice Studio** | `list_voices`, `generate_voiceover`, `generate_audio`, `mix_audio_tracks`, `extract_audio` |
-| **VFX, Captions & Thumbnails** | `create_vfx_animation`, `generate_captions_file`, `create_thumbnail` |
-| **Editing & Inspection** | `edit_video`, `create_video`, `inspect_video` |
+| **Audio & Voice Studio** | `list_voices`, `generate_voiceover`, `generate_audio`, `mix_audio_tracks`, `extract_audio`, `analyze_audio_beats` |
+| **VFX, Shaders & Thumbnails** | `create_vfx_animation`, `generate_captions_file`, `export_subtitles`, `generate_chapters`, `create_thumbnail` |
+| **Editing & Inspection** | `edit_video`, `create_split_screen`, `create_video`, `inspect_video` |
 | **Publishing** | `upload_youtube_video`, `query_tiktok_creator_info`, `upload_tiktok_video`, `check_tiktok_publish_status` |
 
 ---

@@ -1,11 +1,11 @@
 ---
 name: youandtik
-description: Record screen/webcam/mic, generate neural voiceovers with exact word timestamps, synthesize copyright-free SFX and music, render built-in or custom HTML/CSS/SVG/Canvas alpha VFX animations, edit/jump-cut/crop/grade/caption videos with FFmpeg, build 1280x720 thumbnails, inspect frames, and upload directly to YouTube and TikTok via the YouAndTik MCP server. Use whenever the user asks to record, edit, caption, score, animate, thumbnail, or post a YouTube or TikTok video.
+description: Record screen/webcam/mic, analyze music beats, generate neural voiceovers with word timestamps, synthesize copyright-free SFX/music, render 19 built-in VFX presets + WebGL GLSL shaders + custom HTML/Canvas alpha animations (with built-in YTVFX runtime & beat reactivity), edit/jump-cut/crop/grade/blur/spotlight/caption/split-screen videos with FFmpeg, export SRT/VTT/ASS & YouTube chapters, build 1280x720 thumbnails, inspect frames, and upload directly to YouTube and TikTok via the YouAndTik MCP server. Use whenever the user asks to record, edit, caption, score, animate, create VFX/shaders, thumbnail, or post a YouTube or TikTok video.
 ---
 
 # YouAndTik Studio Workflow
 
-Use the `youandtik` MCP server tools (23 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
+Use the `youandtik` MCP server tools (27 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
 
 ## Recommended End-to-End Pipeline
 
@@ -22,27 +22,31 @@ Use the `youandtik` MCP server tools (23 tools) to handle real video production 
    - **Music & SFX:** call `generate_audio` (`kind="music"` or `kind="sfx"`) for copyright-free 44.1 kHz stereo WAV beds and hit cues (`whoosh`, `riser`, `impact_boom`, `bass_drop`, `glitch`, `pop`, `click`, `sparkle_chime`, `tape_stop`, `heartbeat`, `typing`, `camera_shutter`, `notification`, `sweep_up`, `sweep_down`; music: `lofi_chill`, `synth_pulse`, `dark_ambient`, `trap_beat`, `upbeat_electronic`, `cinematic_drone`, `tension_build`).
    - Use `mix_audio_tracks` when you need standalone audio stems with sidechain ducking and `-14 LUFS` normalization.
 
-4. **Author VFX & motion graphics**
-   - Call `create_vfx_animation` to render deterministic alpha-transparent `.webm` (`webm_alpha`) or `.mov` (`mov_alpha`) overlays:
-     - Built-in presets: `subscribe_callout`, `lower_third`, `title_card`, `countdown`, `particles_burst`, `embers_float`, `speed_lines`, `shockwave_ring`, `glitch_bars`.
-     - **Custom AI animation (`preset="custom_html"`):** write a self-contained HTML/CSS/SVG/Canvas document with a transparent background that exposes:
+4. **Author VFX, shaders & beat-reactive motion graphics**
+   - Call `analyze_audio_beats` on music/voice tracks to get exact BPM, `beatTimesSec`, and `strongDropsSec`.
+   - Call `create_vfx_animation` to render deterministic alpha-transparent `.webm` (`webm_alpha`) or `.mov` (`mov_alpha`) overlays (automatically produces a 4-frame `previewSheetPath` so you can visually inspect your VFX!):
+     - **19 built-in presets:** `subscribe_callout`, `lower_third`, `title_card`, `countdown`, `particles_burst`, `embers_float`, `speed_lines`, `shockwave_ring`, `glitch_bars`, `lightning_strike`, `lens_flare_sweep`, `audio_reactor`, `kinetic_hook`, `callout_arrow`, `chapter_card`, `animated_chart`, `confetti_cannon`, `matrix_rain`, `like_comment_share`.
+     - **WebGL GLSL Shaders (`preset="custom_shader"`):** use `shaderTemplate` (`plasma`, `aurora_sweep`, `portal_ring`, `neon_grid`) or pass your own `fragmentShader` using uniforms `u_resolution`, `u_time`, `u_progress`, `u_frame`, `u_accent`, `u_rms`, `u_bass`, `u_mid`, `u_high`, `u_beat`.
+     - **Custom HTML/Canvas (`preset="custom_html"`):** `window.YTVFX` is auto-injected with easings (`YTVFX.ease.*`, `spring`), keyframes (`YTVFX.kf`), `rng`, `noise2D`, `fbm`, `project3D`, `lightningBolt`, `lensFlare`, `glowText`, `kineticText`, and `createEmitter`! Expose:
        ```js
-       window.__setTime = (tSec, frame, totalFrames) => {
-         // Render the exact deterministic state for timestamp tSec
+       window.__setTime = (tSec, frame, totalFrames, audio) => {
+         // audio = { rms, bass, mid, high, isBeat } when audioPath is passed
        };
        ```
-       Do not rely on `requestAnimationFrame`, `setTimeout`, or external network URLs—only deterministic state inside `window.__setTime`.
+       Do not rely on `requestAnimationFrame`, `setTimeout`, or external network URLs—keep everything deterministic inside `window.__setTime`.
 
-5. **Edit, composite, grade & caption**
+5. **Edit, composite, mask, beat-sync, split-screen & caption**
+   - Call `create_split_screen` for `side_by_side`, `top_bottom`, `triple_stack`, or `grid_2x2` multi-video layouts with labels and dividers.
    - Call `edit_video` to assemble clips non-destructively:
      - Auto jump-cut dead air with `removeSilence: true` (or `{ thresholdDb, minSilenceSec, paddingSec }`).
      - Reframe landscape recordings to vertical `9:16` using `fitMode: "blur_background"` (or `crop_center` / `fit_pad`).
      - Join clips with `transitionOut` (`fade`, `fadeblack`, `fadewhite`, `slideleft`, `slideright`, `wipeleft`, `wiperight`, `circleopen`, `pixelize`, `zoomin`, `dissolve`, `hblur`, etc.).
-     - Apply `colorGrade` (`cinematic_teal_orange`, `moody_dark`, `crisp_bright`, `vintage_film`, `warm_golden`, `cyberpunk_neon`, `noir_bw`, `pastel_soft`, `high_contrast_punch`) plus manual sliders, `vignette`, and `filmGrain`.
-     - Layer timed post VFX (`zoom_punch`, `camera_shake`, `rgb_glitch`, `flash_white`, `flash_black`, `blur_soft`, `glow_bloom`, `motion_trail`).
-     - Composite alpha VFX overlays, static PNG logos (auto-looped), or webcam PiP (supports `chromaKey` green screen and `blendMode`).
-     - Burn synced animated `.ass` captions using `captions: { style: "hormozi_pop" | "karaoke_fill" | "neon_glow" | "clean_minimal" | "typewriter" | "comic_slam" | "cinema_sub", words: [...] }`.
-     - Add `progressBar` and/or reactive `waveform`, plus `voiceoverPath`, `musicPath` (`duckMusic: true`), `sfxEvents`, and `normalizeAudio: true` (`-14 LUFS`).
+     - Apply `colorGrade` (`auto_enhance`, `cinematic_teal_orange`, `moody_dark`, `crisp_bright`, `vintage_film`, `warm_golden`, `cyberpunk_neon`, `noir_bw`, `duotone_bw_red`, `sunset_glow`, `arctic_cool`, `pastel_soft`, `high_contrast_punch`) plus manual sliders, `vignette`, `filmGrain`, and `anamorphicBars`.
+     - Protect secrets/faces with `privacyBlurs: [{ x, y, width, height, startSec, endSec, sigma }]` or guide attention with `spotlights`.
+     - Pulse automatically on music beats with `autoBeatSync: { audioPath, effect: "zoom_punch" | "flash_white" | "camera_shake" | "rgb_glitch", strongDropsOnly }`.
+     - Composite alpha VFX overlays, looped static PNG logos (with `motion: "slide_in_left" | "slide_in_right" | "slide_in_bottom" | "float_bob"`), or webcam PiP (supports `chromaKey` green screen and `blendMode`).
+     - Burn synced animated `.ass` captions (`hormozi_pop`, `karaoke_fill`, `neon_glow`, `clean_minimal`, `typewriter`, `comic_slam`, `cinema_sub`), add `progressBar` / `waveform`, and mix `voiceoverPath`, ducked `musicPath`, and `sfxEvents` normalized to `-14 LUFS`.
+   - Use `export_subtitles` (`.srt`/`.vtt`/`.ass`) and `generate_chapters` for YouTube SEO descriptions.
    - Check the returned `warnings` array (for example, if narration is longer than the video timeline).
 
 6. **Visual QA & thumbnail**

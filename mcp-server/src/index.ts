@@ -10,6 +10,7 @@ import {
   listVoices,
   mixAudioTracks,
 } from './core/audio.js';
+import { analyzeAudioBeats } from './core/beats.js';
 import {
   uploadTikTokViaBrowser,
   uploadYouTubeViaBrowser,
@@ -17,6 +18,11 @@ import {
 } from './core/browser.js';
 import { getOAuthConfigStatus, loadEnvFiles } from './core/config.js';
 import { editVideo } from './core/editor.js';
+import {
+  createSplitScreen,
+  exportSubtitlesFile,
+  generateYouTubeChapters,
+} from './core/editor-pro.js';
 import { getStudioSubdir, safeFileName } from './core/media-bin.js';
 import { testAccountConnection } from './core/oauth.js';
 import {
@@ -115,7 +121,7 @@ const captionOptionsSchema = z.object({
 
 const server = new McpServer({
   name: 'youandtik',
-  version: '2.0.0',
+  version: '2.1.0',
 });
 
 /* ---------------- 1. Accounts & System ---------------- */
@@ -452,7 +458,7 @@ server.tool(
 
 server.tool(
   'create_vfx_animation',
-  'Render a REAL alpha-transparent VFX overlay or standalone motion-graphic animation using your default Chromium browser. Use built-in presets (subscribe_callout, lower_third, title_card, countdown, particles_burst, embers_float, speed_lines, shockwave_ring, glitch_bars) OR set preset="custom_html" and author ANY custom HTML/CSS/SVG/Canvas animation exposing window.__setTime(tSec, frame, totalFrames)!',
+  'Render a REAL alpha-transparent VFX overlay or standalone motion-graphic animation using your default Chromium browser. Supports 19 built-in presets (subscribe_callout, lower_third, title_card, countdown, particles_burst, embers_float, speed_lines, shockwave_ring, glitch_bars, lightning_strike, lens_flare_sweep, audio_reactor, kinetic_hook, callout_arrow, chapter_card, animated_chart, confetti_cannon, matrix_rain, like_comment_share), real WebGL GLSL shaders (preset="custom_shader" with shaderTemplate or custom fragmentShader), OR preset="custom_html" with window.YTVFX auto-injected (easings, springs, keyframes, noise/fbm, particles, lightning, lens flare, 3D projection, kineticText) and optional audioPath for real-time beat reactivity! Also generates a 4-frame previewSheetPath so you can inspect your animation visually.',
   {
     preset: z.enum([
       'subscribe_callout',
@@ -464,6 +470,17 @@ server.tool(
       'speed_lines',
       'shockwave_ring',
       'glitch_bars',
+      'lightning_strike',
+      'lens_flare_sweep',
+      'audio_reactor',
+      'kinetic_hook',
+      'callout_arrow',
+      'chapter_card',
+      'animated_chart',
+      'confetti_cannon',
+      'matrix_rain',
+      'like_comment_share',
+      'custom_shader',
       'custom_html',
     ]),
     durationSec: z.number().min(0.4).max(30).default(2.5),
@@ -476,10 +493,21 @@ server.tool(
     subtitle: z.string().optional(),
     handle: z.string().optional(),
     accentColor: z.string().optional(),
+    audioPath: z.string().optional().describe('Optional audio/music/voiceover path for real-time beat-reactive VFX (populates window.__audio and shader uniforms u_rms/u_bass/u_mid/u_high/u_beat)'),
+    targetX: z.number().optional().describe('Target X pixel for callout_arrow preset'),
+    targetY: z.number().optional().describe('Target Y pixel for callout_arrow preset'),
+    chapterNumber: z.string().optional().describe('Chapter number badge e.g. "01" for chapter_card preset'),
+    chartData: z
+      .array(z.object({ label: z.string(), value: z.number(), color: z.string().optional() }))
+      .optional()
+      .describe('Data rows for animated_chart preset'),
+    shaderTemplate: z.enum(['plasma', 'aurora_sweep', 'portal_ring', 'neon_grid']).optional(),
+    fragmentShader: z.string().optional().describe('Custom GLSL fragment shader (uniforms: u_resolution, u_time, u_progress, u_frame, u_accent, u_rms, u_bass, u_mid, u_high, u_beat)'),
     customHtml: z
       .string()
       .optional()
-      .describe('Full HTML document with CSS/SVG/Canvas that defines window.__setTime = (tSec, frame, totalFrames) => { ... } for deterministic frame-accurate rendering.'),
+      .describe('Full HTML document with CSS/SVG/Canvas defining window.__setTime = (tSec, frame, totalFrames, audio) => { ... }. window.YTVFX runtime is auto-injected!'),
+    createPreviewSheet: z.boolean().default(true).describe('Also save a 4-frame dark checkerboard preview PNG'),
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
@@ -488,6 +516,101 @@ server.tool(
       return okJson(await createVfxAnimation(params));
     } catch (err) {
       logEvent('error', 'vfx', 'vfx_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'analyze_audio_beats',
+  'Decode any audio or video track into real 3-band energy envelopes (bass, mid, high, rms), estimate BPM, and return exact beat timestamps & strong drop timestamps for beat-synced editing and reactive VFX.',
+  {
+    filePath: z.string().describe('Absolute path to the audio or video file'),
+    fps: z.number().int().min(10).max(60).default(30),
+    maxDurationSec: z.number().positive().max(300).optional(),
+    beatSensitivity: z.number().min(0.6).max(2.2).optional(),
+  },
+  async ({ filePath, fps, maxDurationSec, beatSensitivity }) => {
+    try {
+      const result = await analyzeAudioBeats(filePath, { fps, maxDurationSec, beatSensitivity });
+      return okJson({
+        filePath: result.filePath,
+        durationSec: result.durationSec,
+        fps: result.fps,
+        estimatedBpm: result.estimatedBpm,
+        beatCount: result.beatTimesSec.length,
+        beatTimesSec: result.beatTimesSec,
+        strongDropsSec: result.strongDropsSec,
+      });
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'create_split_screen',
+  'Combine 2, 3, or 4 videos into a polished side-by-side, top/bottom, triple-stack, or 2x2 grid video with optional divider lines, corner labels, and chosen audio track.',
+  {
+    layout: z.enum(['side_by_side', 'top_bottom', 'triple_stack', 'grid_2x2']),
+    videos: z.array(
+      z.object({
+        path: z.string(),
+        label: z.string().optional(),
+        startSec: z.number().min(0).optional(),
+        endSec: z.number().positive().optional(),
+      })
+    ),
+    format: z.enum(['vertical_9x16', 'landscape_16x9', 'square_1x1']).default('vertical_9x16'),
+    width: z.number().int().optional(),
+    height: z.number().int().optional(),
+    fps: z.number().int().min(15).max(60).default(30),
+    dividerPx: z.number().int().min(0).max(20).default(6),
+    dividerColor: z.string().optional(),
+    audioFromIndex: z.number().int().min(0).default(0),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(await createSplitScreen(params));
+    } catch (err) {
+      logEvent('error', 'video', 'split_screen_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'export_subtitles',
+  'Export real .srt, .vtt, or animated .ass subtitle files from voiceover word timestamps, timed segments, or script text.',
+  {
+    format: z.enum(['srt', 'vtt', 'ass']),
+    captions: captionOptionsSchema,
+    width: z.number().int().default(1080),
+    height: z.number().int().default(1920),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  async (params) => {
+    try {
+      return okJson(exportSubtitlesFile(params));
+    } catch (err) {
+      return errJson(err);
+    }
+  }
+);
+
+server.tool(
+  'generate_chapters',
+  'Format timed topics into valid YouTube description chapter timestamps (enforces 00:00 start and flags chapter rule warnings).',
+  {
+    chapters: z.array(z.object({ startSec: z.number().min(0), title: z.string().min(1) })),
+  },
+  async ({ chapters }) => {
+    try {
+      return okJson(generateYouTubeChapters(chapters));
+    } catch (err) {
       return errJson(err);
     }
   }
@@ -611,6 +734,7 @@ server.tool(
     colorGrade: z
       .enum([
         'none',
+        'auto_enhance',
         'cinematic_teal_orange',
         'moody_dark',
         'crisp_bright',
@@ -618,6 +742,9 @@ server.tool(
         'warm_golden',
         'cyberpunk_neon',
         'noir_bw',
+        'duotone_bw_red',
+        'sunset_glow',
+        'arctic_cool',
         'pastel_soft',
         'high_contrast_punch',
       ])
@@ -629,6 +756,47 @@ server.tool(
     sharpness: z.number().min(0).max(2).optional(),
     vignette: z.boolean().optional(),
     filmGrain: z.number().min(0).max(40).optional(),
+    anamorphicBars: z.boolean().optional().describe('Add 2.39:1 cinematic letterbox bars'),
+    privacyBlurs: z
+      .array(
+        z.object({
+          x: z.number().int().min(0),
+          y: z.number().int().min(0),
+          width: z.number().int().min(16),
+          height: z.number().int().min(16),
+          startSec: z.number().min(0).optional(),
+          endSec: z.number().positive().optional(),
+          sigma: z.number().min(4).max(40).optional(),
+        })
+      )
+      .optional()
+      .describe('Blur sensitive regions (passwords, emails, API keys, faces) during time windows'),
+    spotlights: z
+      .array(
+        z.object({
+          x: z.number().int().min(0),
+          y: z.number().int().min(0),
+          width: z.number().int().min(16),
+          height: z.number().int().min(16),
+          startSec: z.number().min(0).optional(),
+          endSec: z.number().positive().optional(),
+          dim: z.number().min(0.1).max(0.9).optional(),
+          borderColor: z.string().optional(),
+        })
+      )
+      .optional()
+      .describe('Dim surrounding frame and highlight a target rectangle'),
+    autoBeatSync: z
+      .object({
+        audioPath: z.string().optional(),
+        effect: z.enum(['zoom_punch', 'flash_white', 'camera_shake', 'rgb_glitch']),
+        strongDropsOnly: z.boolean().optional(),
+        pulseDurationSec: z.number().min(0.08).max(0.45).optional(),
+        intensity: z.number().min(0.2).max(2).optional(),
+        maxHits: z.number().int().min(1).max(40).optional(),
+      })
+      .optional()
+      .describe('Automatically sync zoom_punch/flash/shake/glitch hits to real detected music beats!'),
     vfxEvents: z
       .array(
         z.object({
@@ -659,6 +827,7 @@ server.tool(
           width: z.number().int().optional(),
           height: z.number().int().optional(),
           opacity: z.number().min(0).max(1).optional(),
+          motion: z.enum(['none', 'slide_in_left', 'slide_in_right', 'slide_in_bottom', 'float_bob']).optional(),
           chromaKey: z
             .object({
               color: z.string().optional(),
@@ -864,7 +1033,7 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.0 (23 tools).');
+  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v2.1 (27 tools).');
 }
 
 main().catch((err) => {

@@ -140,14 +140,14 @@ export function ConsoleTab({
           <div className="mt-3 flex items-baseline justify-between gap-3">
             <div>
               <div className="text-2xl font-semibold tracking-tight text-white">
-                {selfTestResult?.ok ? `${selfTestResult.tools.length} tools` : '23 tools'}
+                {selfTestResult?.ok ? `${selfTestResult.tools.length} tools` : '27 tools'}
               </div>
               <div className="mt-0.5 text-xs text-zinc-500">
                 {selfTestResult
                   ? selfTestResult.ok
                     ? 'Handshake verified'
                     : 'Self-test failed'
-                  : 'Record, Audio, VFX, Edit & Post'}
+                  : 'Record, Audio, Shaders, VFX & Post'}
               </div>
             </div>
             <button

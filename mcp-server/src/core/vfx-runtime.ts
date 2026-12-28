@@ -1,0 +1,383 @@
+/**
+ * Zero-dependency browser Motion-Graphics & VFX runtime (`window.YTVFX`)
+ * injected automatically into custom_canvas and custom_html renders.
+ * Gives AI agents After-Effects-style easings, spring physics, keyframes,
+ * deterministic noise, particles, lightning bolts, lens flares, 3D projection,
+ * and kinetic typography in one-line calls.
+ */
+export const YTVFX_RUNTIME_JS = `
+(() => {
+  const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const invLerp = (a, b, v) => (b === a ? 0 : clamp((v - a) / (b - a), 0, 1));
+
+  const ease = {
+    linear: (t) => t,
+    inQuad: (t) => t * t,
+    outQuad: (t) => 1 - (1 - t) * (1 - t),
+    inCubic: (t) => t * t * t,
+    outCubic: (t) => 1 - Math.pow(1 - t, 3),
+    inOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
+    outExpo: (t) => (t === 1 ? 1 : 1 - Math.pow(2, -10 * t)),
+    inOutExpo: (t) => (t === 0 ? 0 : t === 1 ? 1 : t < 0.5 ? Math.pow(2, 20 * t - 10) / 2 : (2 - Math.pow(2, -20 * t + 10)) / 2),
+    outBack: (t) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); },
+    outElastic: (t) => {
+      if (t === 0 || t === 1) return t;
+      return Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * ((2 * Math.PI) / 3)) + 1;
+    },
+    outBounce: (t) => {
+      const n1 = 7.5625, d1 = 2.75;
+      if (t < 1 / d1) return n1 * t * t;
+      if (t < 2 / d1) return n1 * (t -= 1.5 / d1) * t + 0.75;
+      if (t < 2.5 / d1) return n1 * (t -= 2.25 / d1) * t + 0.9375;
+      return n1 * (t -= 2.625 / d1) * t + 0.984375;
+    },
+  };
+
+  function spring(t, stiffness = 180, damping = 16) {
+    if (t <= 0) return 0;
+    const w0 = Math.sqrt(stiffness);
+    const zeta = damping / (2 * w0);
+    if (zeta < 1) {
+      const wd = w0 * Math.sqrt(1 - zeta * zeta);
+      return 1 - Math.exp(-zeta * w0 * t) * (Math.cos(wd * t) + ((zeta * w0) / wd) * Math.sin(wd * t));
+    }
+    return 1 - Math.exp(-w0 * t) * (1 + w0 * t);
+  }
+
+  // Keyframe interpolator: kf(t, [[time, value, easingName?], ...])
+  function kf(t, frames) {
+    if (!frames || frames.length === 0) return 0;
+    if (t <= frames[0][0]) return frames[0][1];
+    const last = frames[frames.length - 1];
+    if (t >= last[0]) return last[1];
+    for (let i = 0; i < frames.length - 1; i++) {
+      const a = frames[i], b = frames[i + 1];
+      if (t >= a[0] && t <= b[0]) {
+        const u = invLerp(a[0], b[0], t);
+        const fn = ease[b[2] || 'inOutCubic'] || ease.linear;
+        return lerp(a[1], b[1], fn(u));
+      }
+    }
+    return last[1];
+  }
+
+  function rng(seed = 1337) {
+    let a = seed >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function hash2(x, y) {
+    const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
+
+  function noise2D(x, y) {
+    const ix = Math.floor(x), iy = Math.floor(y);
+    const fx = x - ix, fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uy = fy * fy * (3 - 2 * fy);
+    const a = hash2(ix, iy), b = hash2(ix + 1, iy);
+    const c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
+    return lerp(lerp(a, b, ux), lerp(c, d, ux), uy);
+  }
+
+  function fbm(x, y, octaves = 4) {
+    let sum = 0, amp = 0.5, freq = 1;
+    for (let i = 0; i < octaves; i++) {
+      sum += amp * noise2D(x * freq, y * freq);
+      freq *= 2.02;
+      amp *= 0.5;
+    }
+    return sum;
+  }
+
+  function hexToRgb(hex) {
+    const h = String(hex || '#FFFFFF').replace('#', '');
+    const full = h.length === 3 ? h.split('').map(c => c + c).join('') : h;
+    return [parseInt(full.slice(0, 2), 16) || 0, parseInt(full.slice(2, 4), 16) || 0, parseInt(full.slice(4, 6), 16) || 0];
+  }
+
+  function hexToRgba(hex, a = 1) {
+    const [r, g, b] = hexToRgb(hex);
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + clamp(a, 0, 1).toFixed(3) + ')';
+  }
+
+  function lerpColor(hexA, hexB, t) {
+    const a = hexToRgb(hexA), b = hexToRgb(hexB), u = clamp(t, 0, 1);
+    return 'rgb(' + Math.round(lerp(a[0], b[0], u)) + ',' + Math.round(lerp(a[1], b[1], u)) + ',' + Math.round(lerp(a[2], b[2], u)) + ')';
+  }
+
+  function project3D(x, y, z, rx = 0, ry = 0, rz = 0, fov = 700, cx = 0, cy = 0) {
+    const cxR = Math.cos(rx), sxR = Math.sin(rx);
+    const cyR = Math.cos(ry), syR = Math.sin(ry);
+    const czR = Math.cos(rz), szR = Math.sin(rz);
+    let y1 = y * cxR - z * sxR, z1 = y * sxR + z * cxR;
+    let x2 = x * cyR + z1 * syR, z2 = -x * syR + z1 * cyR;
+    let x3 = x2 * czR - y1 * szR, y3 = x2 * szR + y1 * czR;
+    const scale = fov / Math.max(40, fov + z2);
+    return { x: cx + x3 * scale, y: cy + y3 * scale, z: z2, scale };
+  }
+
+  function lightningBolt(ctx, x1, y1, x2, y2, seed = 1, opts = {}) {
+    const r = rng(seed);
+    const steps = opts.segments || 14;
+    const jitter = opts.jitter || 42;
+    const color = opts.color || '#00F5FF';
+    const width = opts.width || 4;
+    const pts = [{ x: x1, y: y1 }];
+    for (let i = 1; i < steps; i++) {
+      const u = i / steps;
+      const env = Math.sin(u * Math.PI);
+      pts.push({
+        x: lerp(x1, x2, u) + (r() - 0.5) * jitter * 2 * env,
+        y: lerp(y1, y2, u) + (r() - 0.5) * jitter * 2 * env,
+      });
+    }
+    pts.push({ x: x2, y: y2 });
+    const drawPath = () => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+    };
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = hexToRgba(color, 0.35);
+    ctx.shadowColor = color;
+    ctx.shadowBlur = width * 7;
+    ctx.lineWidth = width * 3.5;
+    drawPath();
+    ctx.strokeStyle = color;
+    ctx.shadowBlur = width * 3;
+    ctx.lineWidth = width * 1.4;
+    drawPath();
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = Math.max(1.2, width * 0.5);
+    drawPath();
+    ctx.restore();
+    return pts;
+  }
+
+  function lensFlare(ctx, x, y, radius = 260, color = '#00F5FF', alpha = 0.85) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const g = ctx.createRadialGradient(x, y, 0, x, y, radius);
+    g.addColorStop(0, hexToRgba('#FFFFFF', alpha));
+    g.addColorStop(0.18, hexToRgba(color, alpha * 0.72));
+    g.addColorStop(0.55, hexToRgba(color, alpha * 0.16));
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+    // Anamorphic horizontal streak
+    const streakW = radius * 3.6;
+    const sg = ctx.createLinearGradient(x - streakW, y, x + streakW, y);
+    sg.addColorStop(0, 'rgba(0,0,0,0)');
+    sg.addColorStop(0.42, hexToRgba(color, alpha * 0.28));
+    sg.addColorStop(0.5, hexToRgba('#FFFFFF', alpha * 0.95));
+    sg.addColorStop(0.58, hexToRgba(color, alpha * 0.28));
+    sg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = sg;
+    ctx.fillRect(x - streakW, y - radius * 0.08, streakW * 2, radius * 0.16);
+    ctx.restore();
+  }
+
+  function glowText(ctx, text, x, y, opts = {}) {
+    ctx.save();
+    ctx.font = (opts.weight || '900') + ' ' + (opts.size || 72) + 'px ' + (opts.font || '"Segoe UI", Impact, sans-serif');
+    ctx.textAlign = opts.align || 'center';
+    ctx.textBaseline = opts.baseline || 'middle';
+    if (opts.strokeWidth) {
+      ctx.lineWidth = opts.strokeWidth;
+      ctx.strokeStyle = opts.strokeColor || '#000000';
+      ctx.lineJoin = 'round';
+      ctx.strokeText(text, x, y);
+    }
+    ctx.shadowColor = opts.glowColor || opts.color || '#FFFFFF';
+    ctx.shadowBlur = opts.blur ?? 28;
+    ctx.fillStyle = opts.color || '#FFFFFF';
+    ctx.fillText(text, x, y);
+    ctx.restore();
+  }
+
+  function kineticText(ctx, text, x, y, t, opts = {}) {
+    const mode = opts.mode || 'stagger_up';
+    const size = opts.size || 76;
+    const stagger = opts.stagger ?? 0.045;
+    const words = mode === 'word_pop' ? text.split(/\\s+/) : text.split('');
+    ctx.save();
+    ctx.font = (opts.weight || '900') + ' ' + size + 'px ' + (opts.font || 'Impact, "Segoe UI", sans-serif');
+    ctx.textBaseline = 'middle';
+    const gap = mode === 'word_pop' ? size * 0.26 : (opts.tracking || 0);
+    const widths = words.map(w => ctx.measureText(w).width);
+    const totalW = widths.reduce((a, b) => a + b, 0) + Math.max(0, words.length - 1) * gap;
+    let cx = x - totalW / 2;
+    const color = opts.color || '#FFFFFF';
+    const accent = opts.accent || '#FFE500';
+    for (let i = 0; i < words.length; i++) {
+      const localT = t - i * stagger;
+      const p = clamp(localT / (opts.animDur || 0.35), 0, 1);
+      const wMid = cx + widths[i] / 2;
+      if (p > 0) {
+        ctx.save();
+        let dy = 0, sc = 1, alpha = p;
+        if (mode === 'stagger_up') { dy = (1 - ease.outBack(p)) * size * 0.9; }
+        else if (mode === 'word_pop') { sc = 0.4 + 0.6 * ease.outBack(p); }
+        else if (mode === 'wave') { dy = Math.sin(t * 7 + i * 0.6) * size * 0.16; alpha = clamp(t * 4, 0, 1); }
+        ctx.globalAlpha = clamp(alpha, 0, 1);
+        ctx.translate(wMid, y + dy);
+        ctx.scale(sc, sc);
+        ctx.textAlign = 'center';
+        ctx.lineWidth = Math.max(2, size * 0.09);
+        ctx.strokeStyle = '#000000';
+        ctx.lineJoin = 'round';
+        ctx.strokeText(words[i], 0, 0);
+        ctx.shadowColor = accent;
+        ctx.shadowBlur = opts.blur ?? 14;
+        ctx.fillStyle = p < 0.72 && mode !== 'wave' ? accent : color;
+        ctx.fillText(words[i], 0, 0);
+        ctx.restore();
+      }
+      cx += widths[i] + gap;
+    }
+    ctx.restore();
+  }
+
+  function createEmitter(opts = {}) {
+    const r = rng(opts.seed || 777);
+    const count = opts.count || 90;
+    const colors = opts.colors || ['#FFFFFF', '#00F5FF', '#FFE500'];
+    const particles = Array.from({ length: count }, () => ({
+      angle: (opts.direction ?? -Math.PI / 2) + (r() - 0.5) * (opts.spread ?? Math.PI * 2),
+      speed: lerp(opts.minSpeed ?? 120, opts.maxSpeed ?? 650, r()),
+      size: lerp(opts.minSize ?? 4, opts.maxSize ?? 14, r()),
+      rot: r() * Math.PI * 2,
+      vrot: (r() - 0.5) * 14,
+      delay: r() * (opts.emitWindow ?? 0.15),
+      life: lerp((opts.life ?? 1.2) * 0.6, opts.life ?? 1.2, r()),
+      color: colors[Math.floor(r() * colors.length)],
+    }));
+    const ox = opts.originX ?? 540, oy = opts.originY ?? 960;
+    const gravity = opts.gravity ?? 260, drag = opts.drag ?? 1.2;
+    const shape = opts.shape || 'circle';
+    return {
+      draw(ctx, t) {
+        for (const p of particles) {
+          const lt = t - p.delay;
+          if (lt <= 0 || lt > p.life) continue;
+          const u = lt / p.life;
+          const travel = (p.speed / Math.max(0.01, drag)) * (1 - Math.exp(-drag * lt));
+          const x = ox + Math.cos(p.angle) * travel;
+          const y = oy + Math.sin(p.angle) * travel + 0.5 * gravity * lt * lt;
+          const alpha = clamp(1 - Math.pow(u, 1.5), 0, 1);
+          const sz = p.size * (1 - u * 0.35);
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.translate(x, y);
+          ctx.rotate(p.rot + p.vrot * lt);
+          ctx.fillStyle = p.color;
+          ctx.shadowColor = p.color;
+          ctx.shadowBlur = opts.blur ?? 12;
+          if (shape === 'spark') {
+            ctx.fillRect(-sz * 1.4, -sz * 0.25, sz * 2.8, sz * 0.5);
+          } else if (shape === 'confetti' || shape === 'shard') {
+            ctx.fillRect(-sz * 0.6, -sz * 0.32, sz * 1.2, sz * 0.64);
+          } else if (shape === 'ring') {
+            ctx.strokeStyle = p.color;
+            ctx.lineWidth = Math.max(1.5, sz * 0.28);
+            ctx.beginPath(); ctx.arc(0, 0, sz * (1 + u * 2), 0, Math.PI * 2); ctx.stroke();
+          } else {
+            ctx.beginPath(); ctx.arc(0, 0, sz * 0.5, 0, Math.PI * 2); ctx.fill();
+          }
+          ctx.restore();
+        }
+      },
+    };
+  }
+
+  window.YTVFX = { clamp, lerp, invLerp, ease, spring, kf, rng, noise2D, fbm, hexToRgba, lerpColor, project3D, lightningBolt, lensFlare, glowText, kineticText, createEmitter };
+})();
+`;
+
+export const SHADER_TEMPLATES: Record<string, string> = {
+  plasma: `
+precision highp float;
+uniform vec2 u_resolution;
+uniform float u_time;
+uniform float u_progress;
+uniform vec3 u_accent;
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_resolution;
+  vec2 p = (uv - 0.5) * vec2(u_resolution.x / u_resolution.y, 1.0);
+  float v = sin(p.x * 7.0 + u_time * 2.2) + sin(p.y * 6.0 - u_time * 1.8) + sin((p.x + p.y) * 5.0 + u_time * 2.6);
+  float r = length(p);
+  float glow = smoothstep(0.95, 0.05, r) * (0.5 + 0.5 * sin(v * 2.0));
+  vec3 col = mix(u_accent, vec3(1.0), pow(glow, 2.2));
+  float alpha = clamp(glow * sin(u_progress * 3.14159) * 1.35, 0.0, 1.0);
+  gl_FragColor = vec4(col * alpha, alpha);
+}`,
+  aurora_sweep: `
+precision highp float;
+uniform vec2 u_resolution;
+uniform float u_time;
+uniform float u_progress;
+uniform vec3 u_accent;
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_resolution;
+  float wave = sin(uv.x * 6.283 + u_time * 1.7) * 0.14 + sin(uv.x * 11.0 - u_time * 2.3) * 0.06;
+  float band = exp(-pow((uv.y - (0.5 + wave)) * 5.0, 2.0));
+  vec3 col = mix(u_accent, vec3(0.4, 1.0, 0.85), uv.x);
+  float fade = smoothstep(0.0, 0.15, u_progress) * smoothstep(1.0, 0.85, u_progress);
+  float a = clamp(band * 0.85 * fade, 0.0, 1.0);
+  gl_FragColor = vec4(col * a, a);
+}`,
+  portal_ring: `
+precision highp float;
+uniform vec2 u_resolution;
+uniform float u_time;
+uniform float u_progress;
+uniform vec3 u_accent;
+void main() {
+  vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / min(u_resolution.x, u_resolution.y);
+  float d = length(uv);
+  float ang = atan(uv.y, uv.x);
+  float targetR = mix(0.05, 0.42, smoothstep(0.0, 0.45, u_progress));
+  float wobble = 0.018 * sin(ang * 10.0 - u_time * 8.0) + 0.01 * cos(ang * 17.0 + u_time * 12.0);
+  float ring = exp(-pow((d - targetR - wobble) * 28.0, 2.0));
+  float halo = exp(-pow((d - targetR) * 8.0, 2.0)) * 0.55;
+  vec3 col = mix(u_accent, vec3(1.0), ring * 0.9);
+  float fade = smoothstep(0.0, 0.1, u_progress) * smoothstep(1.0, 0.82, u_progress);
+  float a = clamp((ring + halo) * fade, 0.0, 1.0);
+  gl_FragColor = vec4(col * a, a);
+}`,
+  neon_grid: `
+precision highp float;
+uniform vec2 u_resolution;
+uniform float u_time;
+uniform float u_progress;
+uniform vec3 u_accent;
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_resolution;
+  vec2 p = vec2((uv.x - 0.5) * 2.0, (0.52 - uv.y));
+  if (p.y <= 0.02) { gl_FragColor = vec4(0.0); return; }
+  vec2 g = vec2(p.x / p.y, 1.0 / p.y + u_time * 2.4) * 1.4;
+  vec2 f = abs(fract(g - 0.5) - 0.5);
+  float thick = 0.055 + p.y * 0.04;
+  float lx = 1.0 - smoothstep(0.0, thick, f.x);
+  float ly = 1.0 - smoothstep(0.0, thick, f.y);
+  float line = max(lx, ly);
+  float horiz = exp(-p.y * 2.2);
+  float fade = smoothstep(0.0, 0.12, u_progress) * smoothstep(1.0, 0.88, u_progress);
+  float a = clamp(line * smoothstep(0.02, 0.12, p.y) * horiz * 1.25 * fade, 0.0, 1.0);
+  gl_FragColor = vec4(u_accent * a, a);
+}`,
+};

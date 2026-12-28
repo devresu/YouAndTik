@@ -4,6 +4,8 @@ import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { detectChromiumBrowser } from './browser.js';
 import type { WordTimestamp } from './audio.js';
+import { analyzeAudioBeats, type AudioFrameEnvelope } from './beats.js';
+import { SHADER_TEMPLATES, YTVFX_RUNTIME_JS } from './vfx-runtime.js';
 import { getStudioSubdir, requireFfmpeg, runCommand, safeFileName } from './media-bin.js';
 import { logEvent } from './store.js';
 
@@ -322,7 +324,24 @@ export type VfxPreset =
   | 'speed_lines'
   | 'shockwave_ring'
   | 'glitch_bars'
+  | 'lightning_strike'
+  | 'lens_flare_sweep'
+  | 'audio_reactor'
+  | 'kinetic_hook'
+  | 'callout_arrow'
+  | 'chapter_card'
+  | 'animated_chart'
+  | 'confetti_cannon'
+  | 'matrix_rain'
+  | 'like_comment_share'
+  | 'custom_shader'
   | 'custom_html';
+
+export interface ChartDataItem {
+  label: string;
+  value: number;
+  color?: string;
+}
 
 export interface CreateVfxInput {
   preset: VfxPreset;
@@ -338,7 +357,15 @@ export interface CreateVfxInput {
   subtitle?: string;
   handle?: string;
   accentColor?: string;
-  customHtml?: string; // Must expose window.__setTime(tSec, frame, totalFrames) for deterministic rendering
+  audioPath?: string; // Optional audio/music/voiceover for real-time beat-reactive VFX!
+  targetX?: number; // For callout_arrow preset (pixels)
+  targetY?: number; // For callout_arrow preset (pixels)
+  chapterNumber?: string; // For chapter_card preset e.g. "01"
+  chartData?: ChartDataItem[]; // For animated_chart preset
+  shaderTemplate?: 'plasma' | 'aurora_sweep' | 'portal_ring' | 'neon_grid';
+  fragmentShader?: string; // Custom GLSL fragment shader (for preset="custom_shader")
+  customHtml?: string; // Full HTML with window.__setTime(tSec, frame, totalFrames, audio) — window.YTVFX is auto-injected!
+  createPreviewSheet?: boolean; // Generates 4-frame checkerboard preview PNG so AI can inspect VFX visually
 }
 
 function escapeHtml(raw: string): string {
@@ -350,18 +377,117 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function buildShaderHtml(fragSource: string, width: number, height: number, accentHex: string): string {
+  const clean = accentHex.replace('#', '');
+  const r = ((parseInt(clean.slice(0, 2), 16) || 0) / 255).toFixed(4);
+  const g = ((parseInt(clean.slice(2, 4), 16) || 245) / 255).toFixed(4);
+  const b = ((parseInt(clean.slice(4, 6), 16) || 255) / 255).toFixed(4);
+  return `<!doctype html>
+<html>
+<head><meta charset="utf-8" />
+<style>*{margin:0;padding:0}html,body{width:${width}px;height:${height}px;overflow:hidden;background:transparent}canvas{width:100%;height:100%;display:block}</style>
+</head>
+<body>
+<canvas id="gl" width="${width}" height="${height}"></canvas>
+<script>
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: true });
+if (!gl) throw new Error('WebGL context unavailable in headless Chromium.');
+const vertSrc = 'attribute vec2 a_pos; void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }';
+const fragSrc = ${JSON.stringify(fragSource)};
+function compile(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    throw new Error('GLSL compile error: ' + gl.getShaderInfoLog(sh));
+  }
+  return sh;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, vertSrc));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fragSrc));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+  throw new Error('GLSL link error: ' + gl.getProgramInfoLog(prog));
+}
+gl.useProgram(prog);
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+const locPos = gl.getAttribLocation(prog, 'a_pos');
+gl.enableVertexAttribArray(locPos);
+gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+const uRes = gl.getUniformLocation(prog, 'u_resolution');
+const uTime = gl.getUniformLocation(prog, 'u_time');
+const uProg = gl.getUniformLocation(prog, 'u_progress');
+const uFrame = gl.getUniformLocation(prog, 'u_frame');
+const uAccent = gl.getUniformLocation(prog, 'u_accent');
+const uRms = gl.getUniformLocation(prog, 'u_rms');
+const uBass = gl.getUniformLocation(prog, 'u_bass');
+const uMid = gl.getUniformLocation(prog, 'u_mid');
+const uHigh = gl.getUniformLocation(prog, 'u_high');
+const uBeat = gl.getUniformLocation(prog, 'u_beat');
+gl.viewport(0, 0, ${width}, ${height});
+window.__setTime = (t, frame, total, audio) => {
+  const a = audio || { rms: 0, bass: 0, mid: 0, high: 0, isBeat: false };
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  if (uRes) gl.uniform2f(uRes, ${width}, ${height});
+  if (uTime) gl.uniform1f(uTime, t);
+  if (uProg) gl.uniform1f(uProg, total > 1 ? frame / (total - 1) : 0);
+  if (uFrame) gl.uniform1f(uFrame, frame);
+  if (uAccent) gl.uniform3f(uAccent, ${r}, ${g}, ${b});
+  if (uRms) gl.uniform1f(uRms, a.rms || 0);
+  if (uBass) gl.uniform1f(uBass, a.bass || 0);
+  if (uMid) gl.uniform1f(uMid, a.mid || 0);
+  if (uHigh) gl.uniform1f(uHigh, a.high || 0);
+  if (uBeat) gl.uniform1f(uBeat, a.isBeat ? 1.0 : 0.0);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+};
+window.__setTime(0, 0, 1, null);
+</script>
+</body>
+</html>`;
+}
+
 function buildPresetHtml(input: CreateVfxInput, width: number, height: number): string {
   const accent = input.accentColor || '#FFFFFF';
   const title = escapeHtml(input.title || 'YOUR TITLE');
   const subtitle = escapeHtml(input.subtitle || '');
   const handle = escapeHtml(input.handle || '@channel');
 
+  if (input.preset === 'custom_shader') {
+    const frag = input.fragmentShader?.trim() || SHADER_TEMPLATES[input.shaderTemplate || 'plasma'];
+    if (!frag) throw new Error('Provide fragmentShader or shaderTemplate for custom_shader preset.');
+    return buildShaderHtml(frag, width, height, accent === '#FFFFFF' ? '#00F5FF' : accent);
+  }
+
   if (input.preset === 'custom_html') {
     if (!input.customHtml || !input.customHtml.trim()) {
-      throw new Error('custom_html preset requires customHtml markup (expose window.__setTime(tSec, frame, totalFrames)).');
+      throw new Error('custom_html preset requires customHtml markup (expose window.__setTime(tSec, frame, totalFrames, audio)).');
     }
-    return input.customHtml;
+    // Auto-inject window.YTVFX runtime right before </head> or <body> so AI agents get easings/particles/3D/text for free!
+    const runtimeTag = `<script>${YTVFX_RUNTIME_JS}</script>`;
+    if (/<\/head>/i.test(input.customHtml)) {
+      return input.customHtml.replace(/<\/head>/i, `${runtimeTag}</head>`);
+    }
+    if (/<body/i.test(input.customHtml)) {
+      return input.customHtml.replace(/<body/i, `${runtimeTag}<body`);
+    }
+    return `${runtimeTag}${input.customHtml}`;
   }
+
+  const chapterNum = escapeHtml(input.chapterNumber || '01');
+  const targetX = input.targetX ?? Math.round(width * 0.5);
+  const targetY = input.targetY ?? Math.round(height * 0.5);
+  const chartData = input.chartData && input.chartData.length > 0
+    ? input.chartData
+    : [
+        { label: 'ALPHA', value: 42, color: '#00F5FF' },
+        { label: 'BETA', value: 78, color: '#FFE500' },
+        { label: 'GAMMA', value: 96, color: '#FF3D6E' },
+      ];
 
   return `<!doctype html>
 <html>
@@ -384,6 +510,7 @@ function buildPresetHtml(input: CreateVfxInput, width: number, height: number): 
 <body>
 <canvas id="fx" width="${width}" height="${height}"></canvas>
 <div class="stage" id="dom"></div>
+<script>${YTVFX_RUNTIME_JS}</script>
 <script>
 const W = ${width}, H = ${height};
 const PRESET = ${JSON.stringify(input.preset)};
@@ -391,9 +518,14 @@ const ACCENT = ${JSON.stringify(accent)};
 const TITLE = ${JSON.stringify(title)};
 const SUBTITLE = ${JSON.stringify(subtitle)};
 const HANDLE = ${JSON.stringify(handle)};
+const CHAPTER = ${JSON.stringify(chapterNum)};
+const TARGET_X = ${targetX}, TARGET_Y = ${targetY};
+const CHART = ${JSON.stringify(chartData)};
 const canvas = document.getElementById('fx');
 const ctx = canvas.getContext('2d');
 const dom = document.getElementById('dom');
+const confettiLeft = window.YTVFX.createEmitter({ count: 75, originX: 0, originY: H * 0.78, direction: -Math.PI / 3.2, spread: 0.9, minSpeed: 420, maxSpeed: 1080, gravity: 580, drag: 0.85, minSize: 9, maxSize: 18, shape: 'confetti', life: 2.6, colors: [ACCENT === '#FFFFFF' ? '#FFE500' : ACCENT, '#FF3D6E', '#00F5FF', '#FFFFFF'], seed: 101 });
+const confettiRight = window.YTVFX.createEmitter({ count: 75, originX: W, originY: H * 0.78, direction: -Math.PI + Math.PI / 3.2, spread: 0.9, minSpeed: 420, maxSpeed: 1080, gravity: 580, drag: 0.85, minSize: 9, maxSize: 18, shape: 'confetti', life: 2.6, colors: [ACCENT === '#FFFFFF' ? '#00F5FF' : ACCENT, '#FFE500', '#FF3D6E', '#FFFFFF'], seed: 202 });
 
 function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
 function easeOutBack(x) {
@@ -420,11 +552,15 @@ const particles = Array.from({ length: 140 }, (_, i) => ({
   phase: r() * Math.PI * 2,
 }));
 
-window.__setTime = (t, frame, total) => {
+window.__setTime = (t, frame, total, audio) => {
   const dur = Math.max(0.01, total / ${Math.max(1, input.fps ?? 30)});
   const p = clamp(t / dur, 0, 1);
+  const A = audio || { rms: 0.4 + 0.3 * Math.sin(t * 8), bass: 0.4 + 0.35 * Math.abs(Math.sin(t * 6)), mid: 0.45, high: 0.35, isBeat: false };
   ctx.clearRect(0, 0, W, H);
   dom.innerHTML = '';
+  dom.style.alignItems = 'center';
+  dom.style.justifyContent = 'center';
+  dom.style.padding = '0';
 
   if (PRESET === 'particles_burst') {
     const cx = W / 2, cy = H / 2;
@@ -586,9 +722,188 @@ window.__setTime = (t, frame, total) => {
       + '<div style="margin-left:10px;background:' + (clicked ? '#27272a' : '#ff1e42') + ';color:#fff;font-size:22px;font-weight:800;padding:14px 30px;border-radius:999px;transform:scale(' + pressScale + ')">' + (clicked ? 'Subscribed' : 'Subscribe') + '</div>'
       + '<div style="font-size:32px;transform:rotate(' + bellShake.toFixed(1) + 'deg);color:' + (clicked ? '#FFE500' : '#a1a1aa') + '">&#128276;</div>'
       + '</div>';
+  } else if (PRESET === 'lightning_strike') {
+    const col = ACCENT === '#FFFFFF' ? '#00F5FF' : ACCENT;
+    const flash = A.isBeat ? 1.0 : (0.55 + 0.45 * Math.abs(Math.sin(t * 28)));
+    const seed = Math.floor(t * 16) + 7;
+    ctx.save();
+    ctx.globalAlpha = clamp(Math.min(p * 8, (1 - p) * 6, 1) * flash, 0, 1);
+    const pts = window.YTVFX.lightningBolt(ctx, W * 0.5, 0, W * 0.5 + Math.sin(seed) * 90, H * 0.92, seed, { color: col, width: 7, jitter: 95, segments: 18 });
+    // Two glowing branches
+    if (pts.length > 8) {
+      window.YTVFX.lightningBolt(ctx, pts[5].x, pts[5].y, pts[5].x - 220, pts[5].y + 260, seed + 44, { color: col, width: 3.5, jitter: 55, segments: 10 });
+      window.YTVFX.lightningBolt(ctx, pts[9].x, pts[9].y, pts[9].x + 210, pts[9].y + 240, seed + 99, { color: col, width: 3.2, jitter: 50, segments: 9 });
+    }
+    ctx.restore();
+  } else if (PRESET === 'lens_flare_sweep') {
+    const col = ACCENT === '#FFFFFF' ? '#00F5FF' : ACCENT;
+    const x = window.YTVFX.lerp(-W * 0.18, W * 1.18, window.YTVFX.ease.inOutCubic(p));
+    const y = H * 0.46 + Math.sin(p * Math.PI) * -60;
+    const alpha = Math.sin(p * Math.PI) * 0.95;
+    window.YTVFX.lensFlare(ctx, x, y, Math.min(W, H) * 0.34, col, alpha);
+  } else if (PRESET === 'audio_reactor') {
+    const col = ACCENT === '#FFFFFF' ? '#00F5FF' : ACCENT;
+    const cx = W / 2, cy = H / 2;
+    const baseR = Math.min(W, H) * (0.2 + A.bass * 0.05);
+    const bars = 64;
+    ctx.save();
+    for (let i = 0; i < bars; i++) {
+      const ang = (i / bars) * Math.PI * 2 + t * 0.6;
+      const wave = 0.4 + 0.6 * Math.abs(Math.sin(i * 0.45 + t * 6.5));
+      const band = i % 3 === 0 ? A.bass : i % 3 === 1 ? A.mid : A.high;
+      const len = 18 + (band * 0.8 + A.rms * 0.35) * wave * Math.min(W, H) * 0.22;
+      ctx.strokeStyle = i % 8 === 0 ? '#FFFFFF' : col;
+      ctx.lineWidth = Math.max(3, Math.min(W, H) * 0.009);
+      ctx.lineCap = 'round';
+      ctx.shadowColor = col;
+      ctx.shadowBlur = A.isBeat ? 26 : 12;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(ang) * baseR, cy + Math.sin(ang) * baseR);
+      ctx.lineTo(cx + Math.cos(ang) * (baseR + len), cy + Math.sin(ang) * (baseR + len));
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, baseR - 6, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  } else if (PRESET === 'kinetic_hook') {
+    const col = ACCENT === '#FFFFFF' ? '#FFE500' : ACCENT;
+    window.YTVFX.kineticText(ctx, TITLE, W / 2, H / 2 - (SUBTITLE ? 36 : 0), t, {
+      mode: 'word_pop',
+      size: Math.round(Math.min(W, H) * 0.11),
+      color: '#FFFFFF',
+      accent: col,
+      stagger: 0.11,
+      animDur: 0.28,
+    });
+    if (SUBTITLE && t > 0.35) {
+      ctx.globalAlpha = clamp((t - 0.35) / 0.25, 0, 1);
+      window.YTVFX.glowText(ctx, SUBTITLE, W / 2, H / 2 + 86, { size: Math.round(Math.min(W, H) * 0.042), color: col, glowColor: col, blur: 18, strokeWidth: 4 });
+    }
+  } else if (PRESET === 'callout_arrow') {
+    const col = ACCENT === '#FFFFFF' ? '#FFE500' : ACCENT;
+    const enter = window.YTVFX.ease.outBack(clamp(t / 0.45, 0, 1));
+    const exit = clamp((dur - t) / 0.35, 0, 1);
+    const pulse = 1 + 0.14 * Math.sin(t * 10);
+    ctx.save();
+    ctx.globalAlpha = exit;
+    // Pulsing target ring
+    ctx.strokeStyle = col;
+    ctx.shadowColor = col;
+    ctx.shadowBlur = 22;
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.arc(TARGET_X, TARGET_Y, 54 * enter * pulse, 0, Math.PI * 2);
+    ctx.stroke();
+    // Arrow coming from upper-left toward target
+    const sx = TARGET_X - 210, sy = TARGET_Y - 190;
+    const ex = window.YTVFX.lerp(sx, TARGET_X - 46, enter);
+    const ey = window.YTVFX.lerp(sy, TARGET_Y - 46, enter);
+    ctx.lineWidth = 10;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.stroke();
+    const ang = Math.atan2(ey - sy, ex - sx);
+    ctx.beginPath();
+    ctx.moveTo(ex, ey);
+    ctx.lineTo(ex - 36 * Math.cos(ang - 0.52), ey - 36 * Math.sin(ang - 0.52));
+    ctx.moveTo(ex, ey);
+    ctx.lineTo(ex - 36 * Math.cos(ang + 0.52), ey - 36 * Math.sin(ang + 0.52));
+    ctx.stroke();
+    if (TITLE && TITLE !== 'YOUR TITLE') {
+      window.YTVFX.glowText(ctx, TITLE, sx, sy - 38, { size: 36, color: '#FFFFFF', glowColor: col, blur: 12, strokeWidth: 5 });
+    }
+    ctx.restore();
+  } else if (PRESET === 'chapter_card') {
+    const col = ACCENT === '#FFFFFF' ? '#FFE500' : ACCENT;
+    const enter = window.YTVFX.ease.outExpo(clamp(t / 0.5, 0, 1));
+    const exit = window.YTVFX.ease.inCubic(clamp((t - (dur - 0.45)) / 0.45, 0, 1));
+    const opacity = clamp(Math.min(t / 0.18, (dur - t) / 0.25, 1), 0, 1);
+    const tx = -80 * (1 - enter) + 80 * exit;
+    dom.innerHTML = '<div style="display:flex;align-items:center;gap:28px;padding:30px 46px;background:rgba(9,9,11,0.9);border-left:10px solid ' + col + ';border-radius:0 18px 18px 0;transform:translateX(' + tx.toFixed(1) + 'px);opacity:' + opacity.toFixed(3) + ';box-shadow:0 24px 64px rgba(0,0,0,0.72)">'
+      + '<div style="font-size:' + Math.round(Math.min(W, H) * 0.11) + 'px;font-weight:900;color:' + col + ';line-height:1">' + CHAPTER + '</div>'
+      + '<div><div style="font-size:' + Math.round(Math.min(W, H) * 0.056) + 'px;font-weight:900;color:#fff;text-transform:uppercase;letter-spacing:-0.01em">' + TITLE + '</div>'
+      + (SUBTITLE ? '<div style="font-size:' + Math.round(Math.min(W, H) * 0.028) + 'px;color:#a1a1aa;margin-top:4px">' + SUBTITLE + '</div>' : '')
+      + '</div></div>';
+  } else if (PRESET === 'animated_chart') {
+    const maxVal = Math.max(1, ...CHART.map(d => d.value));
+    const padX = Math.round(W * 0.12);
+    const chartW = W - padX * 2;
+    const rowH = Math.min(110, Math.floor((H * 0.52) / CHART.length));
+    const startY = Math.round((H - rowH * CHART.length) / 2);
+    const animP = window.YTVFX.ease.outExpo(clamp(t / (dur * 0.72), 0, 1));
+    ctx.save();
+    if (TITLE && TITLE !== 'YOUR TITLE') {
+      window.YTVFX.glowText(ctx, TITLE, W / 2, startY - 64, { size: Math.round(Math.min(W, H) * 0.055), color: '#fff', blur: 10, strokeWidth: 5 });
+    }
+    CHART.forEach((item, idx) => {
+      const y = startY + idx * rowH;
+      const barMaxW = chartW * 0.72;
+      const curW = Math.max(8, (item.value / maxVal) * barMaxW * animP);
+      const col = item.color || ACCENT;
+      ctx.fillStyle = 'rgba(9,9,11,0.78)';
+      ctx.fillRect(padX, y + 10, chartW, rowH - 22);
+      ctx.fillStyle = col;
+      ctx.shadowColor = col;
+      ctx.shadowBlur = 16;
+      ctx.fillRect(padX + 12, y + 18, curW, rowH - 38);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '800 ' + Math.round(rowH * 0.32) + 'px "Segoe UI", sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(item.label, padX + 24, y + rowH / 2 - 1);
+      ctx.textAlign = 'right';
+      ctx.fillText(String(Math.round(item.value * animP)), padX + chartW - 20, y + rowH / 2 - 1);
+    });
+    ctx.restore();
+  } else if (PRESET === 'confetti_cannon') {
+    confettiLeft.draw(ctx, t);
+    confettiRight.draw(ctx, t);
+  } else if (PRESET === 'matrix_rain') {
+    const col = ACCENT === '#FFFFFF' ? '#00FF88' : ACCENT;
+    const cell = Math.max(22, Math.round(W / 32));
+    const cols = Math.floor(W / cell);
+    const glyphs = '01アイウエオカキクケコ#$%@&';
+    const fade = clamp(Math.min(p * 8, (1 - p) * 6, 1), 0, 1);
+    ctx.save();
+    ctx.globalAlpha = fade * 0.92;
+    ctx.font = '700 ' + Math.round(cell * 0.8) + 'px monospace';
+    for (let c = 0; c < cols; c++) {
+      const rCol = window.YTVFX.rng(500 + c * 97);
+      const speed = 220 + rCol() * 480;
+      const headY = ((t * speed + rCol() * H) % (H + 260)) - 130;
+      for (let k = 0; k < 12; k++) {
+        const y = headY - k * cell;
+        if (y < -cell || y > H + cell) continue;
+        const ch = glyphs[Math.floor((c * 7 + k * 13 + Math.floor(t * 14)) % glyphs.length)];
+        ctx.fillStyle = k === 0 ? '#FFFFFF' : window.YTVFX.hexToRgba(col, Math.max(0.08, 1 - k / 12));
+        ctx.fillText(ch, c * cell, y);
+      }
+    }
+    ctx.restore();
+  } else if (PRESET === 'like_comment_share') {
+    const col = ACCENT === '#FFFFFF' ? '#FF3D6E' : ACCENT;
+    const items = [
+      { icon: '&#9829;', label: 'LIKE', color: col, delay: 0.0 },
+      { icon: '&#128172;', label: 'COMMENT', color: '#FFFFFF', delay: 0.16 },
+      { icon: '&#10148;', label: 'SHARE', color: '#00F5FF', delay: 0.32 },
+    ];
+    dom.style.justifyContent = 'flex-end';
+    dom.style.paddingRight = Math.round(W * 0.08) + 'px';
+    const exit = clamp((dur - t) / 0.35, 0, 1);
+    dom.innerHTML = '<div style="display:flex;flex-direction:column;gap:28px;align-items:center;opacity:' + exit.toFixed(3) + '">'
+      + items.map(it => {
+          const s = window.YTVFX.ease.outBack(clamp((t - it.delay) / 0.38, 0, 1));
+          return '<div style="transform:scale(' + s.toFixed(3) + ');text-align:center">'
+            + '<div style="width:82px;height:82px;border-radius:50%;background:rgba(9,9,11,0.85);border:2px solid ' + it.color + ';color:' + it.color + ';display:flex;align-items:center;justify-content:center;font-size:38px;box-shadow:0 0 24px ' + it.color + '66">' + it.icon + '</div>'
+            + '<div style="margin-top:6px;font-size:16px;font-weight:800;color:#fff;text-shadow:0 3px 10px rgba(0,0,0,0.9)">' + it.label + '</div></div>';
+        }).join('')
+      + '</div>';
   }
 };
-window.__setTime(0, 0, 1);
+window.__setTime(0, 0, 1, null);
 </script>
 </body>
 </html>`;
@@ -596,6 +911,7 @@ window.__setTime(0, 0, 1);
 
 export async function createVfxAnimation(input: CreateVfxInput): Promise<{
   outputPath: string;
+  previewSheetPath?: string;
   format: string;
   width: number;
   height: number;
@@ -603,6 +919,7 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
   durationSec: number;
   framesRendered: number;
   hasAlpha: boolean;
+  audioReactive: boolean;
 }> {
   const binary = detectChromiumBrowser();
   if (!binary) {
@@ -618,6 +935,13 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
   const outFmt = input.outputFormat ?? 'webm_alpha';
   const ext = outFmt === 'mov_alpha' ? '.mov' : outFmt === 'mp4' ? '.mp4' : '.webm';
 
+  // Optional real audio-beat reactivity
+  let audioFrames: AudioFrameEnvelope[] | null = null;
+  if (input.audioPath) {
+    const analysis = await analyzeAudioBeats(input.audioPath, { fps, maxDurationSec: durationSec + 1 });
+    audioFrames = analysis.frames;
+  }
+
   const outDir = getStudioSubdir('vfx');
   const fileName = safeFileName(input.outputFileName || `vfx-${input.preset}-${Date.now()}${ext}`, ext);
   const outputPath = input.outputPath ? path.resolve(input.outputPath) : path.join(outDir, fileName);
@@ -626,16 +950,25 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-vfx-'));
   const html = buildPresetHtml({ ...input, fps }, width, height);
 
-  logEvent('info', 'vfx', 'vfx_start', `Rendering VFX "${input.preset}" (${width}x${height}, ${totalFrames} frames @ ${fps}fps) with ${binary.name}...`, {
+  logEvent('info', 'vfx', 'vfx_start', `Rendering VFX "${input.preset}" (${width}x${height}, ${totalFrames} frames @ ${fps}fps${audioFrames ? ', audio-reactive' : ''}) with ${binary.name}...`, {
     preset: input.preset,
     outputPath,
     outFmt,
+    audioReactive: Boolean(audioFrames),
   });
+
+  const launchArgs = ['--no-sandbox', '--disable-dev-shm-usage'];
+  if (input.preset === 'custom_shader') {
+    // Headless=new enables real hardware/ANGLE WebGL cleanly in modern Chromium (Helium, Chrome, Edge).
+    launchArgs.push('--headless=new', '--ignore-gpu-blocklist', '--enable-webgl');
+  } else {
+    launchArgs.push('--disable-gpu-sandbox');
+  }
 
   const browser = await chromium.launch({
     executablePath: binary.path,
     headless: true,
-    args: ['--no-sandbox', '--disable-gpu-sandbox', '--disable-dev-shm-usage'],
+    args: launchArgs,
   });
 
   try {
@@ -664,16 +997,17 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
     });
     if (!hasSetTime) {
       const detail = pageErrors.length ? ` Page error: ${pageErrors.join('; ')}` : '';
-      throw new Error(`VFX HTML did not register window.__setTime(tSec, frame, totalFrames).${detail}`);
+      throw new Error(`VFX HTML did not register window.__setTime(tSec, frame, totalFrames, audio).${detail}`);
     }
 
     for (let i = 0; i < totalFrames; i++) {
       const tSec = i / fps;
+      const audioSample = audioFrames ? audioFrames[Math.min(i, audioFrames.length - 1)] : null;
       await page.evaluate(
-        ({ t, f, total }) => {
-          (window as unknown as { __setTime: (a: number, b: number, c: number) => void }).__setTime(t, f, total);
+        ({ t, f, total, audio }) => {
+          (window as unknown as { __setTime: (a: number, b: number, c: number, d: unknown) => void }).__setTime(t, f, total, audio);
         },
-        { t: tSec, f: i, total: totalFrames }
+        { t: tSec, f: i, total: totalFrames, audio: audioSample }
       );
       if (pageErrors.length > 0) {
         throw new Error(`VFX script error on frame ${i}: ${pageErrors[0]}`);
@@ -708,13 +1042,46 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
       throw new Error(`FFmpeg VFX encode failed: ${res.stderr.slice(-800)}`);
     }
 
-    logEvent('success', 'vfx', 'vfx_complete', `Created VFX overlay ${path.basename(outputPath)} (${totalFrames} frames, ${outFmt}).`, {
+    // Optional 4-frame dark studio preview contact sheet so the AI can visually inspect its VFX
+    let previewSheetPath: string | undefined;
+    if (input.createPreviewSheet !== false && totalFrames >= 4) {
+      const sampleIdx = [
+        Math.floor(totalFrames * 0.12),
+        Math.floor(totalFrames * 0.38),
+        Math.floor(totalFrames * 0.65),
+        Math.min(totalFrames - 1, Math.floor(totalFrames * 0.9)),
+      ];
+      const previewOut = path.join(getStudioSubdir('frames'), `${path.basename(outputPath, ext)}-preview.png`);
+      const inputs: string[] = [];
+      for (const idx of sampleIdx) {
+        inputs.push('-i', path.join(tmpDir, `frame_${String(idx).padStart(5, '0')}.png`));
+      }
+      const safeArgs = [
+        '-y',
+        ...inputs,
+        '-filter_complex',
+        sampleIdx
+          .map(
+            (_, i) =>
+              `color=c=#141418:s=360x360[bg${i}];[${i}:v]scale=360:360:force_original_aspect_ratio=decrease[fg${i}];[bg${i}][fg${i}]overlay=(W-w)/2:(H-h)/2[t${i}]`
+          )
+          .join(';') + `;[t0][t1][t2][t3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[sheet]`,
+        '-map', '[sheet]',
+        '-frames:v', '1',
+        previewOut,
+      ];
+      const pr = await runCommand(ffmpeg, safeArgs, 30_000);
+      if (pr.code === 0 && fs.existsSync(previewOut)) previewSheetPath = previewOut;
+    }
+
+    logEvent('success', 'vfx', 'vfx_complete', `Created VFX overlay ${path.basename(outputPath)} (${totalFrames} frames, ${outFmt}${audioFrames ? ', audio-reactive' : ''}).`, {
       outputPath,
       preset: input.preset,
     });
 
     return {
       outputPath,
+      previewSheetPath,
       format: outFmt,
       width,
       height,
@@ -722,6 +1089,7 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
       durationSec,
       framesRendered: totalFrames,
       hasAlpha: outFmt !== 'mp4',
+      audioReactive: Boolean(audioFrames),
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
