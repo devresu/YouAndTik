@@ -112,7 +112,7 @@ export async function resolvePython(): Promise<string | null> {
 }
 
 export function getStudioSubdir(
-  subdir: 'audio' | 'vfx' | 'recordings' | 'edits' | 'thumbnails' | 'frames' | 'models' | 'reactions' | 'sfx_library'
+  subdir: 'audio' | 'vfx' | 'recordings' | 'edits' | 'thumbnails' | 'frames' | 'models' | 'reactions' | 'broll' | 'sfx_library'
 ): string {
   const base = getSettings().outputDirectory;
   const dir = path.join(base, subdir);

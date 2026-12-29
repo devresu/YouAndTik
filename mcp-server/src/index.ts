@@ -132,7 +132,7 @@ const captionOptionsSchema = z.object({
 
 const server = new McpServer({
   name: 'youandtik',
-  version: '3.0.0',
+  version: '3.0.1',
 });
 
 /* ---------------- 1. Accounts & System ---------------- */
@@ -331,14 +331,14 @@ server.tool(
 
 server.tool(
   'search_media',
-  'Search funny reaction emojis, transparent PNG stickers, memes, and images across your local reactions folder, built-in transparent Twemoji pack (goofy, freaky, skull, shocked, mind_blown, clown, nerd, eyes, fire, crying, etc.), Giphy (when GIPHY_API_KEY is set), and Openverse Images (free, zero API key). Supports download=true AND removeBackground=true (Pillow edge flood-fill) so stickers float cleanly over clips in edit_video!',
+  'Universal media finder for videos: search and download photos, illustrations, GIFs, transparent stickers, meme templates, stock B-roll videos, and reaction emojis across your local reactions/ & broll/ folders, Openverse Images (free, 800M+ CC photos/graphics/GIFs), Wikimedia Commons (free, photos/logos/GIFs), Imgflip (free, top 100 HD meme templates), Pexels & Pixabay (stock photos/MP4 B-roll with PEXELS_API_KEY / PIXABAY_API_KEY), Giphy (GIFs/stickers with GIPHY_API_KEY), and transparent Twemoji PNGs (ranked last on kind="any" so real images come first). Supports download=true and removeBackground=true (Pillow edge flood-fill) for clean PNG stickers.',
   {
-    query: z.string().min(1).describe('e.g. "goofy", "freaky", "skull", "shocked", "clown", "water bottle"'),
-    kind: z.enum(['any', 'emoji', 'image', 'sticker']).default('any'),
+    query: z.string().min(1).describe('e.g. "cyberpunk city", "cat shocked", "water splash", "drake meme", "fire", "goofy"'),
+    kind: z.enum(['any', 'image', 'photo', 'gif', 'sticker', 'meme', 'video', 'emoji']).default('any'),
     limit: z.number().int().min(1).max(20).default(8),
     download: z.boolean().default(false),
     downloadIndex: z.number().int().min(0).default(0),
-    removeBackground: z.boolean().default(false).describe('Automatically strip solid/light border backgrounds to transparent PNG'),
+    removeBackground: z.boolean().default(false).describe('Automatically strip solid/light border backgrounds to transparent PNG (static images only)'),
     bgTolerance: z.number().min(10).max(120).default(42),
   },
   async (params) => {
@@ -1572,7 +1572,7 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v3.0 (38 tools).');
+  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v3.0.1 (38 tools).');
 }
 
 main().catch((err) => {

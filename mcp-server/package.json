@@ -1,6 +1,6 @@
 {
   "name": "youandtik-mcp-server",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "MCP server & local bridge for creating videos and posting to YouTube and TikTok",
   "type": "module",
   "bin": {
