@@ -148,7 +148,7 @@ def pick_engine(scene, pref):
                     if hasattr(scene.eevee, 'taa_render_samples'):
                         scene.eevee.taa_render_samples = max(16, int(CFG['samples']))
                     if hasattr(scene.eevee, 'use_raytracing'):
-                        scene.eevee.use_raytracing = True
+                        scene.eevee.use_raytracing = False
                 break
 
 def set_bsdf(bsdf, name, val):
@@ -601,7 +601,7 @@ export async function renderWithBlender(input: BlenderRenderInput): Promise<{
   });
 
   try {
-    const res = await runCommand(info.path, ['--background', '--python-exit-code', '1', '--python', pyPath], 600_000);
+    const res = await runCommand(info.path, ['--background', '--factory-startup', '--python-exit-code', '1', '--python', pyPath], 600_000);
     if (res.code !== 0) {
       throw new Error(`Blender render failed: ${(res.stderr || res.stdout).slice(-900)}`);
     }

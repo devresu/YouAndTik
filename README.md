@@ -95,7 +95,7 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 
 ### 1. Download & Install the App
 1. Go to the **[Releases page](https://github.com/devresu/YouAndTik/releases/latest)**.
-2. Download **`YouAndTik_3.0.1_x64-setup.exe`** and run the installer (bundles the desktop app, the full **38-tool MCP server**, FFmpeg, FFprobe, Babylon.js 9.40, and `playwright-core` — no extra cloning or `npm install` required).
+2. Download **`YouAndTik_3.0.2_x64-setup.exe`** and run the installer (bundles the desktop app, the full **38-tool MCP server**, FFmpeg, FFprobe, Babylon.js 9.40, and `playwright-core` — no extra cloning or `npm install` required).
    - **Prerequisites:** **Node.js 20+** (to run the bundled MCP server) and any **Chromium-based browser** (Chrome, Helium, Brave, Vivaldi, or Edge). Optional: `pip install edge-tts` for neural voiceovers (Windows built-in voices work offline as a fallback).
 
 ### 2. Sign In to YouTube or TikTok (No API Keys Needed)

@@ -132,7 +132,7 @@ const captionOptionsSchema = z.object({
 
 const server = new McpServer({
   name: 'youandtik',
-  version: '3.0.1',
+  version: '3.0.2',
 });
 
 /* ---------------- 1. Accounts & System ---------------- */
@@ -879,7 +879,7 @@ server.tool(
   }
 );
 
-const materialConfigSchema = z.object({
+const makeMaterialConfigSchema = () => z.object({
   preset: z
     .enum([
       'brushed_steel',
@@ -1053,7 +1053,7 @@ server.tool(
           position: z.tuple([z.number(), z.number(), z.number()]).optional(),
           rotationDeg: z.tuple([z.number(), z.number(), z.number()]).optional(),
           scale: z.tuple([z.number(), z.number(), z.number()]).optional(),
-          material: materialConfigSchema.optional(),
+          material: makeMaterialConfigSchema().optional(),
           explodeOffset: z.tuple([z.number(), z.number(), z.number()]).optional(),
         })
       )
@@ -1065,7 +1065,7 @@ server.tool(
       .optional()
       .describe('Raw Babylon.js JS body receiving ctx = { BABYLON, scene, root, makeMaterial, makeLabelTexture, params, accentColor }. May return (tSec, progress) => void.'),
     params: z.record(z.union([z.string(), z.number(), z.boolean()])).optional(),
-    material: materialConfigSchema.optional().describe('Global PBR material & stacked procedural texture effects'),
+    material: makeMaterialConfigSchema().optional().describe('Global PBR material & stacked procedural texture effects'),
     accentColor: z.string().optional(),
     label: labelDecalSchema.optional().describe('Crisp text decal wrapped onto the model or screen'),
     showInternalCore: z.boolean().optional().describe('For water_bottle preset: cutaway translucent shell revealing glowing filter core'),
@@ -1572,7 +1572,7 @@ server.tool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v3.0.1 (38 tools).');
+  logEvent('info', 'mcp', 'server_connected', 'External AI agent connected to YouAndTik Studio MCP v3.0.2 (38 tools).');
 }
 
 main().catch((err) => {

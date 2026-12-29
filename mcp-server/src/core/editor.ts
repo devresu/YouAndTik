@@ -173,7 +173,7 @@ export interface EditVideoInput {
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp']);
 
 function resolveDimensions(input: EditVideoInput): { width: number; height: number } {
-  if (input.format === 'custom' && input.width && input.height) {
+  if (input.width && input.height) {
     return {
       width: Math.max(128, Math.round(input.width) - (Math.round(input.width) % 2)),
       height: Math.max(128, Math.round(input.height) - (Math.round(input.height) % 2)),
@@ -447,7 +447,8 @@ export async function editVideo(input: EditVideoInput): Promise<{
     // 1. Expand clips with optional automatic silence removal (jump cuts!)
     const expandedClips: TimelineClip[] = [];
     for (const clip of input.clips) {
-      if (clip.path && clip.removeSilence && !IMAGE_EXTS.has(path.extname(clip.path).toLowerCase())) {
+      const cExt = clip.path ? path.extname(clip.path).toLowerCase() : '';
+      if (clip.path && clip.removeSilence && !IMAGE_EXTS.has(cExt) && cExt !== '.gif') {
         const rsOpts = typeof clip.removeSilence === 'object' ? clip.removeSilence : {};
         const sil = await detectSilence(clip.path, rsOpts.thresholdDb ?? -32, rsOpts.minSilenceSec ?? 0.45, rsOpts.paddingSec ?? 0.08);
         const baseStart = clip.startSec ?? 0;
@@ -721,11 +722,16 @@ export async function editVideo(input: EditVideoInput): Promise<{
     for (const ov of input.overlays ?? []) {
       const p = path.resolve(ov.path);
       if (!fs.existsSync(p)) throw new Error(`Overlay not found: ${p}`);
-      const isImage = IMAGE_EXTS.has(path.extname(p).toLowerCase());
+      const ovExt = path.extname(p).toLowerCase();
+      const isImage = IMAGE_EXTS.has(ovExt);
+      const isGif = ovExt === '.gif';
       const preFlags: string[] = [];
-      // Static PNG/JPG/WebP overlays MUST be looped or they disappear after 1 frame.
+      // Static PNG/JPG/WebP overlays MUST be looped or they disappear after 1 frame;
+      // animated GIFs need -ignore_loop 0 (bounded by -t totalDur) so they keep animating cleanly.
       if (isImage) {
         preFlags.push('-loop', '1', '-t', String(totalDur));
+      } else if (isGif && ov.loop !== false) {
+        preFlags.push('-ignore_loop', '0', '-t', String(totalDur));
       } else if (ov.loop) {
         preFlags.push('-stream_loop', '-1');
       }

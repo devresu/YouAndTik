@@ -173,6 +173,13 @@ export async function craftEffect(input: CraftEffectInput): Promise<{
         validated = true;
       } else {
         const aspect = defaultHeight > defaultWidth ? { w: 270, h: 480 } : { w: 480, h: 270 };
+        const valParams: Record<string, string | number | boolean> = {
+          width: aspect.w,
+          height: aspect.h,
+          durationSec: 0.5,
+          fps: 10,
+          ...resolvedDefaults,
+        };
         const rendered = await createVfxAnimation({
           preset: input.kind === 'glsl_shader' ? 'custom_shader' : 'custom_html',
           width: aspect.w,
@@ -180,9 +187,9 @@ export async function craftEffect(input: CraftEffectInput): Promise<{
           fps: 10,
           durationSec: 0.5,
           outputFormat: 'webm_alpha',
-          accentColor: typeof resolvedDefaults.color === 'string' ? resolvedDefaults.color : '#00F5FF',
-          fragmentShader: input.kind === 'glsl_shader' ? substituteParams(code, resolvedDefaults, true) : undefined,
-          customHtml: input.kind === 'canvas_vfx' ? injectParamsIntoHtml(code, resolvedDefaults) : undefined,
+          accentColor: typeof valParams.color === 'string' ? valParams.color : '#00F5FF',
+          fragmentShader: input.kind === 'glsl_shader' ? substituteParams(code, valParams, true) : undefined,
+          customHtml: input.kind === 'canvas_vfx' ? injectParamsIntoHtml(code, valParams) : undefined,
           createPreviewSheet: true,
           outputPath: path.join(tmp, `${id}.webm`),
         });
@@ -291,7 +298,17 @@ export async function renderCustomEffect(input: {
   paramsUsed: Record<string, string | number | boolean>;
 }> {
   const rec = getCustomEffect(input.id);
-  const paramsUsed = resolveParams(rec.params, input.params);
+  const renderW = input.width ?? rec.defaultWidth;
+  const renderH = input.height ?? rec.defaultHeight;
+  const renderDur = input.durationSec ?? rec.defaultDurationSec;
+  const renderFps = input.fps ?? rec.defaultFps;
+  const paramsUsed: Record<string, string | number | boolean> = {
+    width: renderW,
+    height: renderH,
+    durationSec: renderDur,
+    fps: renderFps,
+    ...resolveParams(rec.params, input.params),
+  };
 
   if (rec.kind === 'ffmpeg_filter') {
     if (!input.inputVideoPath) {
