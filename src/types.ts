@@ -178,7 +178,7 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateDownloadState {
-  phase: 'idle' | 'downloading' | 'verifying' | 'launched' | 'error';
+  phase: 'idle' | 'downloading' | 'verifying' | 'ready' | 'launched' | 'error';
   targetVersion?: string;
   assetName?: string;
   bytesDownloaded: number;

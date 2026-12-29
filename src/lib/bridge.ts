@@ -69,6 +69,12 @@ export async function quitDesktopApp(): Promise<void> {
   }
 }
 
+export async function launchUpdateInstaller(installerPath: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('launch_update_installer', { installerPath });
+  }
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const info = await getBridgeInfo();
   if (info.error) throw new Error(info.error);

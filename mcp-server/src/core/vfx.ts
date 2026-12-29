@@ -6,7 +6,16 @@ import { detectChromiumBrowser } from './browser.js';
 import type { WordTimestamp } from './audio.js';
 import { analyzeAudioBeats, type AudioFrameEnvelope } from './beats.js';
 import { SHADER_TEMPLATES, YTVFX_RUNTIME_JS } from './vfx-runtime.js';
-import { getStudioSubdir, requireFfmpeg, runCommand, safeFileName } from './media-bin.js';
+import {
+  buildH264EncodeArgs,
+  detectHardwareEncoder,
+  getStudioSubdir,
+  requireFfmpeg,
+  runCommand,
+  runWithConcurrency,
+  safeFileName,
+  startPngPipeEncoder,
+} from './media-bin.js';
 import { logEvent } from './store.js';
 
 export type CaptionStylePreset =
@@ -353,7 +362,7 @@ export interface CreateVfxInput {
   fps?: number;
   width?: number;
   height?: number;
-  outputFormat?: 'webm_alpha' | 'mov_alpha' | 'mp4';
+  outputFormat?: 'webm_alpha' | 'mov_alpha' | 'prores_alpha' | 'mp4';
   outputFileName?: string;
   outputPath?: string;
   backgroundColor?: string; // used for mp4 mode
@@ -366,10 +375,10 @@ export interface CreateVfxInput {
   targetY?: number; // For callout_arrow preset (pixels)
   chapterNumber?: string; // For chapter_card preset e.g. "01"
   chartData?: ChartDataItem[]; // For animated_chart preset
-  shaderTemplate?: 'plasma' | 'aurora_sweep' | 'portal_ring' | 'neon_grid';
-  fragmentShader?: string; // Custom GLSL fragment shader (for preset="custom_shader")
-  customHtml?: string; // Full HTML with window.__setTime(tSec, frame, totalFrames, audio) — window.YTVFX is auto-injected!
-  motionBlurSamples?: number; // 1..4 sub-frame motion blur blending (After-Effects-style smooth blur)
+  shaderTemplate?: 'plasma' | 'aurora_sweep' | 'portal_ring' | 'neon_grid' | 'fire_vortex' | 'liquid_chrome' | 'cyber_tunnel' | 'caustic_water';
+  fragmentShader?: string; // Custom GLSL (100 or #version 300 es) fragment shader; declare `uniform sampler2D u_prevFrame;` for ping-pong fluid/trail feedback!
+  customHtml?: string; // Full HTML with window.__setTime(tSec, frame, totalFrames, audio) — window.YTVFX v3.0 is auto-injected!
+  motionBlurSamples?: number; // 1..8 sub-frame motion blur blending (After-Effects-style smooth blur)
   createPreviewSheet?: boolean; // Generates 4-frame checkerboard preview PNG so AI can inspect VFX visually
 }
 
@@ -388,6 +397,8 @@ function buildShaderHtml(fragSource: string, width: number, height: number, acce
   const r = ((parseInt(clean.slice(0, 2), 16) || 0) / 255).toFixed(4);
   const g = ((parseInt(clean.slice(2, 4), 16) || 0) / 255).toFixed(4);
   const b = ((parseInt(clean.slice(4, 6), 16) || 0) / 255).toFixed(4);
+  const isGlsl300 = /^\s*#version\s+300\s+es/m.test(fragSource);
+  const usesFeedback = /\bu_prevFrame\b/.test(fragSource);
   return `<!doctype html>
 <html>
 <head><meta charset="utf-8" />
@@ -397,9 +408,14 @@ function buildShaderHtml(fragSource: string, width: number, height: number, acce
 <canvas id="gl" width="${width}" height="${height}"></canvas>
 <script>
 const canvas = document.getElementById('gl');
-const gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: true });
+const glOpts = { alpha: true, premultipliedAlpha: true, antialias: true, preserveDrawingBuffer: true };
+const gl = canvas.getContext('webgl2', glOpts) || canvas.getContext('webgl', glOpts);
 if (!gl) throw new Error('WebGL context unavailable in headless Chromium.');
-const vertSrc = 'attribute vec2 a_pos; void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }';
+const is300 = ${isGlsl300 ? 'true' : 'false'};
+const useFb = ${usesFeedback ? 'true' : 'false'};
+const vertSrc = is300
+  ? '#version 300 es\\nin vec2 a_pos; void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }'
+  : 'attribute vec2 a_pos; void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }';
 const fragSrc = ${JSON.stringify(fragSource)};
 function compile(type, src) {
   const sh = gl.createShader(type);
@@ -410,20 +426,24 @@ function compile(type, src) {
   }
   return sh;
 }
-const prog = gl.createProgram();
-gl.attachShader(prog, compile(gl.VERTEX_SHADER, vertSrc));
-gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fragSrc));
-gl.linkProgram(prog);
-if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-  throw new Error('GLSL link error: ' + gl.getProgramInfoLog(prog));
+function linkProg(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    throw new Error('GLSL link error: ' + gl.getProgramInfoLog(p));
+  }
+  return p;
 }
-gl.useProgram(prog);
+const prog = linkProg(vertSrc, fragSrc);
 const buf = gl.createBuffer();
 gl.bindBuffer(gl.ARRAY_BUFFER, buf);
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
 const locPos = gl.getAttribLocation(prog, 'a_pos');
 gl.enableVertexAttribArray(locPos);
 gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+
 const uRes = gl.getUniformLocation(prog, 'u_resolution');
 const uTime = gl.getUniformLocation(prog, 'u_time');
 const uProg = gl.getUniformLocation(prog, 'u_progress');
@@ -434,9 +454,55 @@ const uBass = gl.getUniformLocation(prog, 'u_bass');
 const uMid = gl.getUniformLocation(prog, 'u_mid');
 const uHigh = gl.getUniformLocation(prog, 'u_high');
 const uBeat = gl.getUniformLocation(prog, 'u_beat');
+const uPrev = gl.getUniformLocation(prog, 'u_prevFrame');
+
+// Ping-pong FBO feedback for multi-frame fluid/smoke/trail shaders (when shader declares u_prevFrame)
+let fbos = null, texs = null, blitProg = null, blitLoc = -1, blitTex = null, fbIdx = 0;
+if (useFb) {
+  const mkTarget = () => {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ${width}, ${height}, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const f = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    return { t, f };
+  };
+  const a0 = mkTarget(), a1 = mkTarget();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  fbos = [a0.f, a1.f]; texs = [a0.t, a1.t];
+  blitProg = linkProg(
+    'attribute vec2 a_pos; varying vec2 v_uv; void main(){ v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }',
+    'precision highp float; varying vec2 v_uv; uniform sampler2D u_tex; void main(){ gl_FragColor = texture2D(u_tex, v_uv); }'
+  );
+  blitLoc = gl.getAttribLocation(blitProg, 'a_pos');
+  blitTex = gl.getUniformLocation(blitProg, 'u_tex');
+}
+
 gl.viewport(0, 0, ${width}, ${height});
 window.__setTime = (t, frame, total, audio) => {
   const a = audio || { rms: 0, bass: 0, mid: 0, high: 0, isBeat: false };
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(locPos);
+  gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+
+  if (useFb && fbos) {
+    const src = fbIdx, dst = 1 - fbIdx;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbos[dst]);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texs[src]);
+    if (uPrev) gl.uniform1i(uPrev, 0);
+  } else {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);
   if (uRes) gl.uniform2f(uRes, ${width}, ${height});
@@ -450,6 +516,21 @@ window.__setTime = (t, frame, total, audio) => {
   if (uHigh) gl.uniform1f(uHigh, a.high || 0);
   if (uBeat) gl.uniform1f(uBeat, a.isBeat ? 1.0 : 0.0);
   gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+  if (useFb && fbos && blitProg) {
+    const dst = 1 - fbIdx;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(blitProg);
+    gl.enableVertexAttribArray(blitLoc);
+    gl.vertexAttribPointer(blitLoc, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texs[dst]);
+    if (blitTex) gl.uniform1i(blitTex, 0);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    fbIdx = dst;
+  }
 };
 window.__setTime(0, 0, 1, null);
 </script>
@@ -948,10 +1029,11 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
   const width = Math.max(128, Math.min(3840, Math.round(input.width ?? 1080)));
   const height = Math.max(128, Math.min(3840, Math.round(input.height ?? 1920)));
   const fps = Math.max(12, Math.min(60, Math.round(input.fps ?? 30)));
-  const durationSec = Math.max(0.4, Math.min(30, input.durationSec ?? 2.5));
+  const durationSec = Math.max(0.2, Math.min(120, input.durationSec ?? 2.5));
   const totalFrames = Math.max(1, Math.round(durationSec * fps));
   const outFmt = input.outputFormat ?? 'webm_alpha';
-  const ext = outFmt === 'mov_alpha' ? '.mov' : outFmt === 'mp4' ? '.mp4' : '.webm';
+  const ext = outFmt === 'mov_alpha' || outFmt === 'prores_alpha' ? '.mov' : outFmt === 'mp4' ? '.mp4' : '.webm';
+  const mbSamples = Math.max(1, Math.min(8, Math.round(input.motionBlurSamples ?? 1)));
 
   // Optional real audio-beat reactivity
   let audioFrames: AudioFrameEnvelope[] | null = null;
@@ -968,16 +1050,44 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-vfx-'));
   const html = buildPresetHtml({ ...input, fps }, width, height);
 
-  logEvent('info', 'vfx', 'vfx_start', `Rendering VFX "${input.preset}" (${width}x${height}, ${totalFrames} frames @ ${fps}fps${audioFrames ? ', audio-reactive' : ''}) with ${binary.name}...`, {
+  logEvent('info', 'vfx', 'vfx_start', `Rendering VFX "${input.preset}" (${width}x${height}, ${totalFrames} frames @ ${fps}fps${audioFrames ? ', audio-reactive' : ''}${mbSamples === 1 ? ', piped' : `, ${mbSamples}x motion-blur`}) with ${binary.name}...`, {
     preset: input.preset,
     outputPath,
     outFmt,
     audioReactive: Boolean(audioFrames),
   });
 
+  const buildVfxOutputArgs = async (): Promise<string[]> => {
+    if (outFmt === 'mov_alpha') return ['-c:v', 'qtrle', '-pix_fmt', 'argb', outputPath];
+    if (outFmt === 'prores_alpha') return ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le', outputPath];
+    if (outFmt === 'mp4') {
+      const bg = (input.backgroundColor || '#09090b').replace('#', '');
+      const hw = await detectHardwareEncoder();
+      return [
+        '-f', 'lavfi', '-t', String(durationSec), '-i', `color=c=0x${bg}:s=${width}x${height}:r=${fps}`,
+        '-filter_complex', '[1:v][0:v]overlay=0:0,format=yuv420p[outv]',
+        '-map', '[outv]',
+        ...buildH264EncodeArgs(hw, 'high_bitrate'),
+        '-movflags', '+faststart',
+        outputPath,
+      ];
+    }
+    return [
+      '-c:v', 'libvpx-vp9',
+      '-pix_fmt', 'yuva420p',
+      '-deadline', 'good',
+      '-cpu-used', '4',
+      '-row-mt', '1',
+      '-threads', '0',
+      '-crf', '22',
+      '-b:v', '0',
+      '-auto-alt-ref', '0',
+      outputPath,
+    ];
+  };
+
   const launchArgs = ['--no-sandbox', '--disable-dev-shm-usage'];
-  if (input.preset === 'custom_shader') {
-    // Headless=new enables real hardware/ANGLE WebGL cleanly in modern Chromium (Helium, Chrome, Edge).
+  if (input.preset === 'custom_shader' || input.preset === 'custom_html') {
     launchArgs.push('--headless=new', '--ignore-gpu-blocklist', '--enable-webgl');
   } else {
     launchArgs.push('--disable-gpu-sandbox');
@@ -989,6 +1099,20 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
     args: launchArgs,
   });
 
+  const sampleIndices =
+    input.createPreviewSheet !== false && totalFrames >= 4
+      ? [
+          Math.floor(totalFrames * 0.12),
+          Math.floor(totalFrames * 0.38),
+          Math.floor(totalFrames * 0.65),
+          Math.min(totalFrames - 1, Math.floor(totalFrames * 0.9)),
+        ]
+      : [];
+  const sampleIdxSet = new Set(sampleIndices);
+  const sampleBuffers = new Map<number, Buffer>();
+  const usePipe = mbSamples === 1;
+  let pipeEnc = usePipe ? startPngPipeEncoder(ffmpeg, fps, await buildVfxOutputArgs(), 300_000) : null;
+
   try {
     const context = await browser.newContext({
       viewport: { width, height },
@@ -998,7 +1122,6 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
-    // Block external network fetches so animations render fast & deterministically offline.
     await page.route('**/*', (route) => {
       const url = route.request().url();
       if (url.startsWith('data:') || url.startsWith('about:') || url.startsWith('blob:')) {
@@ -1008,7 +1131,7 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
     });
 
     await page.setContent(html, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(80);
+    await page.waitForTimeout(60);
 
     const hasSetTime = await page.evaluate(() => {
       return typeof (window as unknown as { __setTime?: unknown }).__setTime === 'function';
@@ -1018,12 +1141,10 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
       throw new Error(`VFX HTML did not register window.__setTime(tSec, frame, totalFrames, audio).${detail}`);
     }
 
-    // Support optional After-Effects-style sub-frame motion blur (1..4 samples blended across 180° shutter)
-    const mbSamples = Math.max(1, Math.min(4, Math.round(input.motionBlurSamples ?? 1)));
     const renderFrames = totalFrames * mbSamples;
 
     for (let i = 0; i < totalFrames; i++) {
-      if (mbSamples === 1) {
+      if (usePipe) {
         const tSec = i / fps;
         const audioSample = audioFrames ? audioFrames[Math.min(i, audioFrames.length - 1)] : null;
         await page.evaluate(
@@ -1035,12 +1156,13 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
         if (pageErrors.length > 0) {
           throw new Error(`VFX script error on frame ${i}: ${pageErrors[0]}`);
         }
-        const framePath = path.join(tmpDir, `frame_${String(i).padStart(5, '0')}.png`);
-        await page.screenshot({ path: framePath, omitBackground: outFmt !== 'mp4' });
+        const buf = await page.screenshot({ omitBackground: outFmt !== 'mp4' });
+        if (sampleIdxSet.has(i)) sampleBuffers.set(i, buf);
+        await pipeEnc!.writeFrame(buf);
       } else {
         const audioSample = audioFrames ? audioFrames[Math.min(i, audioFrames.length - 1)] : null;
         for (let s = 0; s < mbSamples; s++) {
-          const shutterFrac = ((s / mbSamples) - 0.5) * 0.5; // 180-degree shutter centered on frame
+          const shutterFrac = ((s / mbSamples) - 0.5) * 0.5;
           const tSec = Math.max(0, (i + shutterFrac) / fps);
           await page.evaluate(
             ({ t, f, total, audio }) => {
@@ -1056,85 +1178,68 @@ export async function createVfxAnimation(input: CreateVfxInput): Promise<{
         }
       }
     }
+  } catch (err) {
+    pipeEnc?.abort();
+    throw err;
   } finally {
     await browser.close();
   }
 
   try {
-    const mbSamples = Math.max(1, Math.min(4, Math.round(input.motionBlurSamples ?? 1)));
-    if (mbSamples > 1) {
-      // Blend sub-frames into silky motion-blurred output frames using FFmpeg tmix
-      for (let i = 0; i < totalFrames; i++) {
-        const subInputs: string[] = [];
-        for (let s = 0; s < mbSamples; s++) {
-          subInputs.push('-i', path.join(tmpDir, `sub_${String(i).padStart(5, '0')}_${s}.png`));
-        }
-        const outFrame = path.join(tmpDir, `frame_${String(i).padStart(5, '0')}.png`);
-        const weights = Array.from({ length: mbSamples }, () => '1').join(' ');
-        const fcMix =
-          Array.from({ length: mbSamples }, (_, s) => `[${s}:v]format=rgba[s${s}]`).join(';') +
-          `;${Array.from({ length: mbSamples }, (_, s) => `[s${s}]`).join('')}concat=n=${mbSamples}:v=1:a=0,tmix=frames=${mbSamples}:weights='${weights}',select='eq(n\\,${mbSamples - 1})'[out]`;
-        const mr = await runCommand(ffmpeg, ['-y', ...subInputs, '-filter_complex', fcMix, '-map', '[out]', '-frames:v', '1', outFrame], 20_000);
-        if (mr.code !== 0) {
-          // Graceful fallback to sharp center sub-frame
-          fs.copyFileSync(path.join(tmpDir, `sub_${String(i).padStart(5, '0')}_${Math.floor(mbSamples / 2)}.png`), outFrame);
-        }
+    if (usePipe && pipeEnc) {
+      const res = await pipeEnc.finish();
+      if (res.code !== 0) {
+        throw new Error(`FFmpeg piped VFX encode failed: ${res.stderr.slice(-800)}`);
       }
-    }
-
-    const pattern = path.join(tmpDir, 'frame_%05d.png');
-    const args = ['-y', '-framerate', String(fps), '-i', pattern];
-    if (outFmt === 'mov_alpha') {
-      args.push('-c:v', 'qtrle', '-pix_fmt', 'argb', outputPath);
-    } else if (outFmt === 'mp4') {
-      const bg = (input.backgroundColor || '#09090b').replace('#', '');
-      args.push(
-        '-f', 'lavfi', '-t', String(durationSec), '-i', `color=c=0x${bg}:s=${width}x${height}:r=${fps}`,
-        '-filter_complex', '[1:v][0:v]overlay=0:0,format=yuv420p[outv]',
-        '-map', '[outv]',
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-movflags', '+faststart',
-        outputPath
-      );
     } else {
-      // Multi-threaded fast VP9 alpha encoding (~3-4x faster while preserving crisp yuva420p alpha!)
-      args.push(
-        '-c:v', 'libvpx-vp9',
-        '-pix_fmt', 'yuva420p',
-        '-deadline', 'good',
-        '-cpu-used', '4',
-        '-row-mt', '1',
-        '-threads', '0',
-        '-crf', '22',
-        '-b:v', '0',
-        '-auto-alt-ref', '0',
-        outputPath
+      // Blend sub-frames in parallel into silky motion-blurred output frames using FFmpeg tmix
+      await runWithConcurrency(
+        Array.from({ length: totalFrames }, (_, i) => i),
+        4,
+        async (i) => {
+          const subInputs: string[] = [];
+          for (let s = 0; s < mbSamples; s++) {
+            subInputs.push('-i', path.join(tmpDir, `sub_${String(i).padStart(5, '0')}_${s}.png`));
+          }
+          const outFrame = path.join(tmpDir, `frame_${String(i).padStart(5, '0')}.png`);
+          const weights = Array.from({ length: mbSamples }, () => '1').join(' ');
+          const fcMix =
+            Array.from({ length: mbSamples }, (_, s) => `[${s}:v]format=rgba[s${s}]`).join(';') +
+            `;${Array.from({ length: mbSamples }, (_, s) => `[s${s}]`).join('')}concat=n=${mbSamples}:v=1:a=0,tmix=frames=${mbSamples}:weights='${weights}',select='eq(n\\,${mbSamples - 1})'[out]`;
+          const mr = await runCommand(ffmpeg, ['-y', ...subInputs, '-filter_complex', fcMix, '-map', '[out]', '-frames:v', '1', outFrame], 20_000);
+          if (mr.code !== 0) {
+            fs.copyFileSync(path.join(tmpDir, `sub_${String(i).padStart(5, '0')}_${Math.floor(mbSamples / 2)}.png`), outFrame);
+          }
+        }
       );
-    }
 
-    const res = await runCommand(ffmpeg, args, 180_000);
-    if (res.code !== 0) {
-      throw new Error(`FFmpeg VFX encode failed: ${res.stderr.slice(-800)}`);
+      const pattern = path.join(tmpDir, 'frame_%05d.png');
+      const res = await runCommand(ffmpeg, ['-y', '-framerate', String(fps), '-i', pattern, ...(await buildVfxOutputArgs())], 240_000);
+      if (res.code !== 0) {
+        throw new Error(`FFmpeg VFX encode failed: ${res.stderr.slice(-800)}`);
+      }
     }
 
     // Optional 4-frame dark studio preview contact sheet so the AI can visually inspect its VFX
     let previewSheetPath: string | undefined;
-    if (input.createPreviewSheet !== false && totalFrames >= 4) {
-      const sampleIdx = [
-        Math.floor(totalFrames * 0.12),
-        Math.floor(totalFrames * 0.38),
-        Math.floor(totalFrames * 0.65),
-        Math.min(totalFrames - 1, Math.floor(totalFrames * 0.9)),
-      ];
+    if (sampleIndices.length === 4) {
       const previewOut = path.join(getStudioSubdir('frames'), `${path.basename(outputPath, ext)}-preview.png`);
       const inputs: string[] = [];
-      for (const idx of sampleIdx) {
-        inputs.push('-i', path.join(tmpDir, `frame_${String(idx).padStart(5, '0')}.png`));
+      for (let k = 0; k < sampleIndices.length; k++) {
+        const idx = sampleIndices[k];
+        if (usePipe) {
+          const p = path.join(tmpDir, `sample_${k}.png`);
+          fs.writeFileSync(p, sampleBuffers.get(idx)!);
+          inputs.push('-i', p);
+        } else {
+          inputs.push('-i', path.join(tmpDir, `frame_${String(idx).padStart(5, '0')}.png`));
+        }
       }
       const safeArgs = [
         '-y',
         ...inputs,
         '-filter_complex',
-        sampleIdx
+        sampleIndices
           .map(
             (_, i) =>
               `color=c=#141418:s=360x360[bg${i}];[${i}:v]scale=360:360:force_original_aspect_ratio=decrease[fg${i}];[bg${i}][fg${i}]overlay=(W-w)/2:(H-h)/2[t${i}]`
@@ -1360,11 +1465,12 @@ export async function extractFrames(input: {
   const stem = `${path.basename(resolved, path.extname(resolved))}-${Date.now()}`;
   const frames: string[] = [];
 
-  for (let i = 0; i < times.length; i++) {
+  const extracted = await runWithConcurrency(times, 4, async (ts, i) => {
     const p = path.join(outDir, `${stem}-f${i + 1}.png`);
-    const r = await runCommand(ffmpeg, ['-y', '-ss', String(times[i]), ...webmDec, '-i', resolved, '-frames:v', '1', p], 30_000);
-    if (r.code === 0 && fs.existsSync(p)) frames.push(p);
-  }
+    const r = await runCommand(ffmpeg, ['-y', '-ss', String(ts), ...webmDec, '-i', resolved, '-frames:v', '1', p], 30_000);
+    return r.code === 0 && fs.existsSync(p) ? p : null;
+  });
+  for (const p of extracted) if (p) frames.push(p);
 
   let contactSheetPath: string | undefined;
   if (input.createContactSheet !== false && frames.length >= 2) {

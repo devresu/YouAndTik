@@ -73,13 +73,17 @@ export interface BlenderRenderInput {
   textureEffect?: string;
   lighting?: string;
   animation?: 'turntable_360' | 'hero_float' | 'explode_parts' | 'static_still';
+  cameraMove?: 'static' | 'orbit_360' | 'dolly_in' | 'dolly_out' | 'crane_up' | 'low_hero_pan' | 'handheld_drift';
+  groundFloor?: 'none' | 'matte_shadow' | 'glossy_mirror';
+  bloom?: boolean;
+  dofFstop?: number;
   renderEngine?: 'EEVEE' | 'CYCLES';
   samples?: number;
   durationSec?: number;
   fps?: number;
   width?: number;
   height?: number;
-  outputFormat?: 'png_alpha' | 'png' | 'webm_alpha' | 'mov_alpha' | 'mp4';
+  outputFormat?: 'png_alpha' | 'png' | 'webm_alpha' | 'mov_alpha' | 'prores_alpha' | 'mp4';
   backgroundColor?: string;
   exportGlb?: boolean;
   createPreviewSheet?: boolean;
@@ -114,6 +118,10 @@ function buildBlenderPythonScript(cfg: {
   textureEffect: string;
   lighting: string;
   animation: string;
+  cameraMove: string;
+  groundFloor: string;
+  bloom: boolean;
+  dofFstop: number;
   renderEngine: string;
   samples: number;
   width: number;
@@ -137,9 +145,32 @@ def pick_engine(scene, pref):
     items = [e.identifier for e in scene.render.bl_rna.properties['engine'].enum_items]
     if pref == 'CYCLES' and 'CYCLES' in items:
         scene.render.engine = 'CYCLES'
-        scene.cycles.device = 'CPU'
         scene.cycles.samples = int(CFG['samples'])
-        scene.cycles.use_denoising = False
+        # Auto-enable GPU Cycles (OPTIX -> CUDA -> HIP -> ONEAPI -> METAL) with clean CPU fallback
+        used_gpu = False
+        try:
+            prefs = bpy.context.preferences.addons['cycles'].preferences
+            for dev_type in ('OPTIX', 'CUDA', 'HIP', 'ONEAPI', 'METAL'):
+                try:
+                    prefs.compute_device_type = dev_type
+                    prefs.get_devices()
+                    devs = [d for d in prefs.devices if d.type != 'CPU']
+                    if devs:
+                        for d in prefs.devices:
+                            d.use = (d.type != 'CPU')
+                        scene.cycles.device = 'GPU'
+                        used_gpu = True
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if not used_gpu:
+            scene.cycles.device = 'CPU'
+        try:
+            scene.cycles.use_denoising = True
+        except Exception:
+            pass
     else:
         for cand in ('BLENDER_EEVEE_NEXT', 'BLENDER_EEVEE'):
             if cand in items:
@@ -468,6 +499,67 @@ cam_obj.location = (0.0, -cam_dist, ctr.z + span * 0.14)
 cam_dir = ctr - cam_obj.location
 cam_obj.rotation_euler = cam_dir.to_track_quat('-Z', 'Y').to_euler()
 
+# Optional shallow Depth-of-Field bokeh focused cleanly on the hero subject
+if CFG.get('dofFstop', 0) > 0:
+    cam_data.dof.use_dof = True
+    cam_data.dof.focus_distance = cam_dist
+    cam_data.dof.aperture_fstop = float(CFG['dofFstop'])
+
+# Optional studio pedestal floor (glossy_mirror or matte_shadow)
+if CFG.get('groundFloor') in ('glossy_mirror', 'matte_shadow') and meshes:
+    bpy.ops.mesh.primitive_cylinder_add(radius=span * 1.4, depth=0.04, vertices=72, location=(ctr.x, ctr.y, min_c.z - 0.025))
+    fl = bpy.context.active_object
+    fl_mat = make_pbr_mat('StudioFloor', 'polished_chrome' if CFG['groundFloor'] == 'glossy_mirror' else 'matte_obsidian', (0.03, 0.04, 0.06), tuple(CFG['accentColor']), 'none')
+    fl.data.materials.append(fl_mat)
+
+# Optional Hollywood Compositor Fog-Glow Bloom (guarded across Blender 4.x & 5.x)
+if CFG.get('bloom', True):
+    try:
+        scene.use_nodes = True
+        nt = getattr(scene, 'node_tree', None)
+        if nt and nt.nodes:
+            rl = next((n for n in nt.nodes if n.type == 'R_LAYERS'), None)
+            comp = next((n for n in nt.nodes if n.type == 'COMPOSITE'), None)
+            if rl and comp:
+                glare = nt.nodes.new('CompositorNodeGlare')
+                glare.glare_type = 'FOG_GLOW'
+                if hasattr(glare, 'quality'):
+                    glare.quality = 'HIGH'
+                if hasattr(glare, 'threshold'):
+                    glare.threshold = 1.15
+                if hasattr(glare, 'mix'):
+                    glare.mix = -0.35
+                nt.links.new(rl.outputs['Image'], glare.inputs['Image'])
+                nt.links.new(glare.outputs['Image'], comp.inputs['Image'])
+    except Exception:
+        pass
+
+def apply_camera_move(p, t_sec):
+    cm = CFG.get('cameraMove', 'static')
+    e = 4*p*p*p if p < 0.5 else 1 - pow(-2*p + 2, 3) / 2
+    r = cam_dist
+    ang = 0.0
+    z_off = span * 0.14
+    if cm == 'orbit_360':
+        ang = p * math.pi * 2
+    elif cm == 'dolly_in':
+        r = cam_dist * (1.28 - 0.36 * e)
+        ang = (e - 0.5) * 0.25
+    elif cm == 'dolly_out':
+        r = cam_dist * (0.86 + 0.38 * e)
+    elif cm == 'crane_up':
+        z_off = span * (-0.18 + 0.72 * e)
+        ang = (e - 0.5) * 0.3
+    elif cm == 'low_hero_pan':
+        z_off = -span * 0.16
+        ang = -0.5 + e * 1.0
+        r = cam_dist * 0.94
+    elif cm == 'handheld_drift':
+        ang = math.sin(t_sec * 1.1) * 0.12
+        z_off = span * (0.14 + math.cos(t_sec * 0.85) * 0.06)
+    cam_obj.location = (ctr.x + math.sin(ang) * r, ctr.y - math.cos(ang) * r, ctr.z + z_off)
+    cam_obj.rotation_euler = (ctr - cam_obj.location).to_track_quat('-Z', 'Y').to_euler()
+
 # Render settings
 pick_engine(scene, CFG['renderEngine'])
 scene.render.resolution_x = int(CFG['width'])
@@ -496,6 +588,7 @@ else:
     total = int(CFG['totalFrames'])
     for f in range(total):
         p = f / max(1, total - 1)
+        apply_camera_move(p, f / max(1, int(CFG['fps'])))
         if CFG['animation'] == 'explode_parts':
             e = math.sin(p * math.pi)
             root.rotation_euler = (0.0, 0.0, -0.35 + p * 0.9)
@@ -547,13 +640,13 @@ export async function renderWithBlender(input: BlenderRenderInput): Promise<{
 
   const outFmt = input.outputFormat ?? 'png_alpha';
   const isStill = outFmt === 'png' || outFmt === 'png_alpha';
-  const transparent = outFmt === 'png_alpha' || outFmt === 'webm_alpha' || outFmt === 'mov_alpha';
+  const transparent = outFmt === 'png_alpha' || outFmt === 'webm_alpha' || outFmt === 'mov_alpha' || outFmt === 'prores_alpha';
   const width = Math.max(128, Math.min(3840, Math.round(input.width ?? (isStill ? 1024 : 720))));
   const height = Math.max(128, Math.min(3840, Math.round(input.height ?? (isStill ? 1024 : 1280))));
   const fps = isStill ? 1 : Math.max(12, Math.min(60, Math.round(input.fps ?? 24)));
-  const durationSec = isStill ? 0 : Math.max(0.5, Math.min(20, input.durationSec ?? 3.0));
+  const durationSec = isStill ? 0 : Math.max(0.2, Math.min(60, input.durationSec ?? 3.0));
   const totalFrames = isStill ? 1 : Math.max(2, Math.round(durationSec * fps));
-  const ext = isStill ? '.png' : outFmt === 'mov_alpha' ? '.mov' : outFmt === 'mp4' ? '.mp4' : '.webm';
+  const ext = isStill ? '.png' : outFmt === 'mov_alpha' || outFmt === 'prores_alpha' ? '.mov' : outFmt === 'mp4' ? '.mp4' : '.webm';
 
   const outDir = getStudioSubdir('models');
   const stem = input.preset || (input.modelPath ? path.basename(input.modelPath, path.extname(input.modelPath)) : 'blender-3d');
@@ -579,6 +672,10 @@ export async function renderWithBlender(input: BlenderRenderInput): Promise<{
     textureEffect: input.textureEffect || 'brushed_linear',
     lighting: input.lighting || 'studio_dark',
     animation: input.animation || (isStill ? 'static_still' : 'turntable_360'),
+    cameraMove: input.cameraMove || 'static',
+    groundFloor: input.groundFloor || 'none',
+    bloom: Boolean(input.bloom),
+    dofFstop: input.dofFstop ?? 0,
     renderEngine: input.renderEngine || 'EEVEE',
     samples: Math.max(8, Math.min(256, Math.round(input.samples ?? (input.renderEngine === 'CYCLES' ? 32 : 24)))),
     width,
@@ -611,6 +708,7 @@ export async function renderWithBlender(input: BlenderRenderInput): Promise<{
       const pattern = path.join(framesDir, 'frame_%05d.png');
       const args = ['-y', '-framerate', String(fps), '-i', pattern];
       if (outFmt === 'mov_alpha') args.push('-c:v', 'qtrle', '-pix_fmt', 'argb', outputPath);
+      else if (outFmt === 'prores_alpha') args.push('-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le', outputPath);
       else if (outFmt === 'mp4') {
         const bg = (input.backgroundColor || '#05080f').replace('#', '');
         args.push('-f', 'lavfi', '-t', String(durationSec), '-i', `color=c=0x${bg}:s=${width}x${height}:r=${fps}`, '-filter_complex', '[1:v][0:v]overlay=0:0,format=yuv420p[outv]', '-map', '[outv]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-movflags', '+faststart', outputPath);

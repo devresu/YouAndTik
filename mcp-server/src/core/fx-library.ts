@@ -4,10 +4,11 @@ import path from 'node:path';
 import { getDataDir } from './config.js';
 import { getStudioSubdir, requireFfmpeg, runCommand, safeFileName } from './media-bin.js';
 import { logEvent } from './store.js';
+import { create3DModel } from './model3d.js';
 import { createVfxAnimation } from './vfx.js';
 import { inspectVideo, type VideoInspection } from './video.js';
 
-export type CustomEffectKind = 'canvas_vfx' | 'glsl_shader' | 'ffmpeg_filter';
+export type CustomEffectKind = 'canvas_vfx' | 'glsl_shader' | 'ffmpeg_filter' | 'babylon_3d';
 
 export interface EffectParamDef {
   name: string;
@@ -139,7 +140,7 @@ export async function craftEffect(input: CraftEffectInput): Promise<{
   if (!code) throw new Error('Effect code cannot be empty.');
 
   const params = input.params ?? [];
-  const defaultDurationSec = Math.max(0.4, Math.min(30, input.defaultDurationSec ?? 2.0));
+  const defaultDurationSec = Math.max(0.2, Math.min(120, input.defaultDurationSec ?? 2.0));
   const defaultWidth = Math.max(128, Math.min(3840, Math.round(input.defaultWidth ?? 1080)));
   const defaultHeight = Math.max(128, Math.min(3840, Math.round(input.defaultHeight ?? 1920)));
   const defaultFps = Math.max(12, Math.min(60, Math.round(input.defaultFps ?? 30)));
@@ -170,6 +171,19 @@ export async function craftEffect(input: CraftEffectInput): Promise<{
           throw new Error(`FFmpeg filter validation failed: ${r.stderr.slice(-600)}`);
         }
         previewPath = destPreview;
+        validated = true;
+      } else if (input.kind === 'babylon_3d') {
+        const rendered = await create3DModel({
+          engine: 'babylon',
+          customJs: substituteParams(code, resolvedDefaults),
+          params: resolvedDefaults,
+          width: 360,
+          height: 360,
+          outputFormat: 'png_alpha',
+          createPreviewSheet: true,
+          outputPath: path.join(tmp, `${id}.png`),
+        });
+        previewPath = rendered.previewSheetPath;
         validated = true;
       } else {
         const aspect = defaultHeight > defaultWidth ? { w: 270, h: 480 } : { w: 480, h: 270 };
@@ -281,7 +295,7 @@ export async function renderCustomEffect(input: {
   width?: number;
   height?: number;
   fps?: number;
-  outputFormat?: 'webm_alpha' | 'mov_alpha' | 'mp4';
+  outputFormat?: 'webm_alpha' | 'mov_alpha' | 'prores_alpha' | 'mp4';
   backgroundColor?: string;
   audioPath?: string;
   motionBlurSamples?: number;
@@ -352,6 +366,31 @@ export async function renderCustomEffect(input: {
       outputPath,
     });
     return { effectId: rec.id, kind: rec.kind, outputPath, inspection, paramsUsed };
+  }
+
+  if (rec.kind === 'babylon_3d') {
+    const rendered = await create3DModel({
+      engine: 'babylon',
+      customJs: substituteParams(rec.code, paramsUsed),
+      params: paramsUsed,
+      durationSec: renderDur,
+      width: renderW,
+      height: renderH,
+      fps: renderFps,
+      outputFormat: input.outputFormat === 'prores_alpha' ? 'mov_alpha' : (input.outputFormat ?? 'webm_alpha'),
+      backgroundColor: input.backgroundColor,
+      accentColor: typeof paramsUsed.color === 'string' ? paramsUsed.color : '#00F5FF',
+      createPreviewSheet: input.createPreviewSheet ?? true,
+      outputFileName: input.outputFileName || `${rec.id}-${Date.now()}`,
+      outputPath: input.outputPath,
+    });
+    return {
+      effectId: rec.id,
+      kind: rec.kind,
+      outputPath: rendered.outputPath,
+      previewSheetPath: rendered.previewSheetPath,
+      paramsUsed,
+    };
   }
 
   const rendered = await createVfxAnimation({

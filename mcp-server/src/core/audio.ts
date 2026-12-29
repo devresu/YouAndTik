@@ -579,7 +579,8 @@ export type MusicPreset =
 
 export interface GenerateAudioInput {
   kind: 'sfx' | 'music';
-  preset: SfxPreset | MusicPreset;
+  preset?: SfxPreset | MusicPreset;
+  customDsp?: string; // Optional raw JS stereo DSP body receiving ctx = { left, right, n, sr, durationSec, bpm, rootMidi, intensity, rand, midiToHz }
   durationSec?: number;
   bpm?: number;
   intensity?: number; // 0.2 .. 1.5
@@ -596,27 +597,49 @@ export async function generateProceduralAudio(input: GenerateAudioInput): Promis
   durationSec: number;
   sampleRate: number;
 }> {
+  const presetName = input.customDsp ? 'custom_dsp' : (input.preset || (input.kind === 'music' ? 'synth_pulse' : 'whoosh'));
   const defaultDur =
     input.kind === 'music'
       ? 20
-      : input.preset === 'riser' || input.preset === 'bass_drop' || input.preset === 'heartbeat'
+      : presetName === 'riser' || presetName === 'bass_drop' || presetName === 'heartbeat'
       ? 2.2
-      : input.preset === 'whoosh' || input.preset === 'impact_boom' || input.preset === 'sweep_up' || input.preset === 'sweep_down'
+      : presetName === 'whoosh' || presetName === 'impact_boom' || presetName === 'sweep_up' || presetName === 'sweep_down'
       ? 1.1
-      : input.preset === 'typing'
+      : presetName === 'typing'
       ? 1.6
       : 0.6;
 
-  const durationSec = Math.max(0.15, Math.min(180, input.durationSec ?? defaultDur));
+  const durationSec = Math.max(0.15, Math.min(300, input.durationSec ?? defaultDur));
   const n = Math.floor(durationSec * SAMPLE_RATE);
   const left = new Float32Array(n);
   const right = new Float32Array(n);
   const intensity = Math.max(0.2, Math.min(1.5, input.intensity ?? 0.9));
   const rand = mulberry32(input.seed ?? Date.now() & 0xffffff);
-  const bpm = Math.max(60, Math.min(180, input.bpm ?? (input.preset === 'lofi_chill' ? 84 : input.preset === 'trap_beat' ? 140 : 118)));
-  const root = input.rootMidi ?? (input.preset === 'dark_ambient' || input.preset === 'tension_build' ? 45 : 57);
+  const bpm = Math.max(40, Math.min(220, input.bpm ?? (presetName === 'lofi_chill' ? 84 : presetName === 'trap_beat' ? 140 : 118)));
+  const root = input.rootMidi ?? (presetName === 'dark_ambient' || presetName === 'tension_build' ? 45 : 57);
 
-  if (input.kind === 'sfx') {
+  if (input.customDsp?.trim()) {
+    const dspFn = new Function('ctx', input.customDsp) as (ctx: {
+      left: Float32Array;
+      right: Float32Array;
+      n: number;
+      sr: number;
+      durationSec: number;
+      bpm: number;
+      rootMidi: number;
+      intensity: number;
+      rand: () => number;
+      midiToHz: (m: number) => number;
+    }) => void;
+    dspFn({ left, right, n, sr: SAMPLE_RATE, durationSec, bpm, rootMidi: root, intensity, rand, midiToHz });
+    // Soft-clip safety limiter so custom DSP never blows out digital 0 dBFS
+    for (let i = 0; i < n; i++) {
+      const l = Number.isFinite(left[i]) ? left[i] : 0;
+      const r = Number.isFinite(right[i]) ? right[i] : 0;
+      left[i] = Math.tanh(l * intensity);
+      right[i] = Math.tanh(r * intensity);
+    }
+  } else if (input.kind === 'sfx') {
     let lpL = 0;
     let lpR = 0;
     let phase = 0;
@@ -1209,18 +1232,18 @@ export async function generateProceduralAudio(input: GenerateAudioInput): Promis
   }
 
   const outDir = getStudioSubdir('audio');
-  const fileName = safeFileName(input.outputFileName || `${input.kind}-${input.preset}-${Date.now()}.wav`, '.wav');
+  const fileName = safeFileName(input.outputFileName || `${input.kind}-${presetName}-${Date.now()}.wav`, '.wav');
   const audioPath = input.outputPath ? path.resolve(input.outputPath) : path.join(outDir, fileName);
   writeStereoWav(audioPath, left, right);
 
-  logEvent('success', 'audio', 'audio_generated', `Generated ${input.kind} "${input.preset}" (${durationSec.toFixed(1)}s) -> ${path.basename(audioPath)}`, {
+  logEvent('success', 'audio', 'audio_generated', `Generated ${input.kind} "${presetName}" (${durationSec.toFixed(1)}s) -> ${path.basename(audioPath)}`, {
     audioPath,
     kind: input.kind,
-    preset: input.preset,
+    preset: presetName,
     durationSec,
   });
 
-  return { audioPath, kind: input.kind, preset: input.preset, durationSec, sampleRate: SAMPLE_RATE };
+  return { audioPath, kind: input.kind, preset: presetName, durationSec, sampleRate: SAMPLE_RATE };
 }
 
 export interface MixAudioTrack {

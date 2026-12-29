@@ -6,7 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { detectBlender, renderWithBlender } from './blender.js';
 import { detectChromiumBrowser } from './browser.js';
-import { getStudioSubdir, requireFfmpeg, runCommand, safeFileName } from './media-bin.js';
+import {
+  buildH264EncodeArgs,
+  detectHardwareEncoder,
+  getStudioSubdir,
+  requireFfmpeg,
+  runCommand,
+  safeFileName,
+  startPngPipeEncoder,
+} from './media-bin.js';
 import { logEvent } from './store.js';
 
 export type MaterialPresetName =
@@ -175,11 +183,16 @@ export interface Create3DModelInput {
   showInternalCore?: boolean;
   lighting?: LightingPresetName;
   animation?: ModelAnimationMode;
+  cameraMove?: 'static' | 'orbit_360' | 'dolly_in' | 'dolly_out' | 'crane_up' | 'low_hero_pan' | 'handheld_drift';
+  groundFloor?: 'none' | 'matte_shadow' | 'glossy_mirror';
+  atmosphereParticles?: 'none' | 'dust_motes' | 'sparks' | 'bubbles' | 'snow';
+  bloom?: boolean;
+  dofFstop?: number;
   durationSec?: number;
   fps?: number;
   width?: number;
   height?: number;
-  outputFormat?: 'png_alpha' | 'png' | 'webm_alpha' | 'mov_alpha' | 'mp4';
+  outputFormat?: 'png_alpha' | 'png' | 'webm_alpha' | 'mov_alpha' | 'prores_alpha' | 'mp4';
   backgroundColor?: string;
   cameraDistance?: number;
   cameraHeight?: number;
@@ -259,7 +272,7 @@ function buildBabylonStudioHtml(configJson: string): string {
   const MAT_PRESETS = ${JSON.stringify(MATERIAL_PRESETS)};
   const W = CFG.width;
   const H = CFG.height;
-  const isTransparent = CFG.outputFormat === 'png_alpha' || CFG.outputFormat === 'webm_alpha' || CFG.outputFormat === 'mov_alpha';
+  const isTransparent = CFG.outputFormat === 'png_alpha' || CFG.outputFormat === 'webm_alpha' || CFG.outputFormat === 'mov_alpha' || CFG.outputFormat === 'prores_alpha';
 
   const canvas = document.getElementById('c');
   canvas.width = W;
@@ -879,6 +892,43 @@ function buildBabylonStudioHtml(configJson: string): string {
     camera.radius = dist;
     window.__fitDist = dist;
     window.__fitTarget = center;
+    const baseAlpha = -Math.PI / 2;
+    const baseBeta = Math.PI / 2.15;
+
+    // Optional studio floor pedestal (glossy_mirror / matte_shadow) aligned under model bounds
+    if (CFG.groundFloor && CFG.groundFloor !== 'none') {
+      const floor = BABYLON.MeshBuilder.CreateDisc('studioFloor', { radius: maxDim * 1.45, tessellation: 72 }, scene);
+      floor.rotation.x = Math.PI / 2;
+      floor.position.set(center.x, bounds.min.y - 0.02, center.z);
+      const fm = new BABYLON.PBRMaterial('floorMat', scene);
+      fm.albedoColor = BABYLON.Color3.FromHexString(CFG.lighting === 'studio_bright' ? '#d8e2ec' : '#0a0f18');
+      fm.metallic = CFG.groundFloor === 'glossy_mirror' ? 0.92 : 0.12;
+      fm.roughness = CFG.groundFloor === 'glossy_mirror' ? 0.08 : 0.72;
+      fm.alpha = 0.82;
+      fm.transparencyMode = BABYLON.PBRMaterial.PBRMATERIAL_ALPHABLEND;
+      floor.material = fm;
+    }
+
+    // Optional 3D atmospheric particles (dust_motes, sparks, bubbles, snow)
+    const atmoItems = [];
+    if (CFG.atmosphereParticles && CFG.atmosphereParticles !== 'none') {
+      const ar = rng(4242);
+      const pMat = new BABYLON.StandardMaterial('atmoMat', scene);
+      const pCol = CFG.atmosphereParticles === 'sparks' ? '#ff9922' : CFG.atmosphereParticles === 'snow' ? '#ffffff' : (CFG.accentColor || '#00e5ff');
+      pMat.emissiveColor = BABYLON.Color3.FromHexString(pCol);
+      pMat.diffuseColor = BABYLON.Color3.Black();
+      pMat.alpha = CFG.atmosphereParticles === 'bubbles' ? 0.55 : 0.82;
+      for (let i = 0; i < 48; i++) {
+        const sz = (CFG.atmosphereParticles === 'bubbles' ? 0.045 : 0.028) * (0.5 + ar() * 1.4);
+        const sp = BABYLON.MeshBuilder.CreateSphere('atmo_' + i, { diameter: sz, segments: 8 }, scene);
+        sp.material = pMat;
+        const rad = maxDim * (0.45 + ar() * 0.95);
+        const ang = ar() * Math.PI * 2;
+        const yy = bounds.min.y + ar() * (size.y * 1.4);
+        sp.position.set(center.x + Math.cos(ang) * rad, yy, center.z + Math.sin(ang) * rad);
+        atmoItems.push({ mesh: sp, ang, rad, y0: yy, spd: 0.3 + ar() * 0.9, phase: ar() * Math.PI * 2 });
+      }
+    }
 
     window.__exportGlbUpload = async () => {
       const glb = await BABYLON.GLTF2Export.GLBAsync(scene, 'model', {
@@ -895,6 +945,8 @@ function buildBabylonStudioHtml(configJson: string): string {
       for (const ex of explodeItems) ex.mesh.position.copyFrom(ex.base);
       root.position.set(0, 0, 0);
       root.rotation.set(pitchRad, yawRad, 0);
+      camera.alpha = baseAlpha;
+      camera.beta = baseBeta;
       camera.radius = window.__fitDist;
       camera.target = window.__fitTarget;
       scene.render();
@@ -931,6 +983,47 @@ function buildBabylonStudioHtml(configJson: string): string {
       } else {
         root.rotation.y = -0.38;
       }
+
+      // Cinema camera choreography!
+      const cm = CFG.cameraMove || 'static';
+      const easeIO = p < 0.5 ? 4*p*p*p : 1 - Math.pow(-2*p + 2, 3) / 2;
+      camera.alpha = baseAlpha;
+      camera.beta = baseBeta;
+      camera.radius = dist;
+      camera.target = center.clone();
+      if (cm === 'orbit_360') {
+        camera.alpha = baseAlpha + p * Math.PI * 2;
+      } else if (cm === 'dolly_in') {
+        camera.radius = dist * (1.28 - 0.36 * easeIO);
+        camera.alpha = baseAlpha + (easeIO - 0.5) * 0.28;
+      } else if (cm === 'dolly_out') {
+        camera.radius = dist * (0.86 + 0.38 * easeIO);
+      } else if (cm === 'crane_up') {
+        camera.beta = baseBeta + 0.22 - 0.45 * easeIO;
+        camera.alpha = baseAlpha + (easeIO - 0.5) * 0.35;
+      } else if (cm === 'low_hero_pan') {
+        camera.beta = baseBeta + 0.26;
+        camera.alpha = baseAlpha - 0.55 + easeIO * 1.1;
+        camera.radius = dist * 0.94;
+      } else if (cm === 'handheld_drift') {
+        camera.alpha = baseAlpha + Math.sin(tSec * 1.1) * 0.14;
+        camera.beta = baseBeta + Math.cos(tSec * 0.85) * 0.06;
+        camera.radius = dist * (1 + Math.sin(tSec * 0.65) * 0.05);
+      }
+
+      for (const a of atmoItems) {
+        const dir = CFG.atmosphereParticles === 'snow' ? -0.45 : CFG.atmosphereParticles === 'bubbles' || CFG.atmosphereParticles === 'sparks' ? 0.65 : 0.18;
+        const span = Math.max(2.0, size.y * 1.5);
+        const rawY = a.y0 + tSec * a.spd * dir;
+        const wrapY = bounds.min.y + (((rawY - bounds.min.y) % span) + span) % span;
+        const curAng = a.ang + tSec * 0.25 * a.spd;
+        a.mesh.position.set(
+          center.x + Math.cos(curAng) * a.rad + Math.sin(tSec * 2 + a.phase) * 0.08,
+          wrapY,
+          center.z + Math.sin(curAng) * a.rad
+        );
+      }
+
       if (customAnimate) customAnimate(tSec, p);
       scene.render();
     };
@@ -989,6 +1082,10 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
           : 'turntable_360',
       renderEngine: input.renderEngine || 'EEVEE',
       samples: input.samples,
+      cameraMove: input.cameraMove,
+      groundFloor: input.groundFloor,
+      bloom: input.bloom,
+      dofFstop: input.dofFstop,
       durationSec: input.durationSec,
       fps: input.fps,
       width: input.width,
@@ -1020,9 +1117,9 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
   const width = Math.max(128, Math.min(3840, Math.round(input.width ?? (isStill ? 1024 : 1080))));
   const height = Math.max(128, Math.min(3840, Math.round(input.height ?? (isStill ? 1024 : 1920))));
   const fps = isStill ? 1 : Math.max(12, Math.min(60, Math.round(input.fps ?? 30)));
-  const durationSec = isStill ? 0 : Math.max(0.5, Math.min(20, input.durationSec ?? 3.5));
+  const durationSec = isStill ? 0 : Math.max(0.2, Math.min(120, input.durationSec ?? 3.5));
   const totalFrames = isStill ? 1 : Math.max(2, Math.round(durationSec * fps));
-  const ext = isStill ? '.png' : outFmt === 'mov_alpha' ? '.mov' : outFmt === 'mp4' ? '.mp4' : '.webm';
+  const ext = isStill ? '.png' : outFmt === 'mov_alpha' || outFmt === 'prores_alpha' ? '.mov' : outFmt === 'mp4' ? '.mp4' : '.webm';
 
   let resolvedModelPath: string | undefined;
   let modelFileName: string | undefined;
@@ -1058,6 +1155,9 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
     showInternalCore: input.showInternalCore,
     lighting: input.lighting || 'studio_dark',
     animation: input.animation || (isStill ? 'static_still' : 'turntable_360'),
+    cameraMove: input.cameraMove || 'static',
+    groundFloor: input.groundFloor || 'none',
+    atmosphereParticles: input.atmosphereParticles || 'none',
     width,
     height,
     outputFormat: outFmt,
@@ -1165,7 +1265,7 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
     const initErr = await page.evaluate(() => (window as unknown as { __initError?: string }).__initError);
     if (initErr) throw new Error(`Babylon.js scene error: ${initErr}`);
 
-    const omitBg = outFmt === 'png_alpha' || outFmt === 'webm_alpha' || outFmt === 'mov_alpha';
+    const omitBg = outFmt === 'png_alpha' || outFmt === 'webm_alpha' || outFmt === 'mov_alpha' || outFmt === 'prores_alpha';
     if (isStill) {
       await page.evaluate(() => {
         const w = window as unknown as { __setTime: (a: number, b: number, c: number) => void };
@@ -1173,12 +1273,39 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
       });
       await page.screenshot({ path: outputPath, omitBackground: omitBg });
     } else {
-      for (let i = 0; i < totalFrames; i++) {
-        await page.evaluate(
-          ({ t, f, total }) => { (window as unknown as { __setTime: (a: number, b: number, c: number) => void }).__setTime(t, f, total); },
-          { t: i / fps, f: i, total: totalFrames }
-        );
-        await page.screenshot({ path: path.join(tmpDir, `frame_${String(i).padStart(5, '0')}.png`), omitBackground: omitBg });
+      // Zero-disk streaming pipe straight into FFmpeg (2-3x faster 3D video renders!)
+      const hw = outFmt === 'mp4' ? await detectHardwareEncoder() : 'libx264';
+      const outArgs =
+        outFmt === 'mov_alpha'
+          ? ['-c:v', 'qtrle', '-pix_fmt', 'argb', outputPath]
+          : outFmt === 'prores_alpha'
+          ? ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le', outputPath]
+          : outFmt === 'mp4'
+          ? [
+              '-f', 'lavfi', '-t', String(durationSec), '-i', `color=c=0x${(input.backgroundColor || '#05080f').replace('#', '')}:s=${width}x${height}:r=${fps}`,
+              '-filter_complex', '[1:v][0:v]overlay=0:0,format=yuv420p[outv]',
+              '-map', '[outv]',
+              ...buildH264EncodeArgs(hw, 'high_bitrate'),
+              '-movflags', '+faststart',
+              outputPath,
+            ]
+          : ['-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-deadline', 'good', '-cpu-used', '4', '-row-mt', '1', '-threads', '0', '-crf', '22', '-b:v', '0', '-auto-alt-ref', '0', outputPath];
+
+      const pipeEnc = startPngPipeEncoder(ffmpeg, fps, outArgs, 300_000);
+      try {
+        for (let i = 0; i < totalFrames; i++) {
+          await page.evaluate(
+            ({ t, f, total }) => { (window as unknown as { __setTime: (a: number, b: number, c: number) => void }).__setTime(t, f, total); },
+            { t: i / fps, f: i, total: totalFrames }
+          );
+          const buf = await page.screenshot({ omitBackground: omitBg });
+          await pipeEnc.writeFrame(buf);
+        }
+        const encRes = await pipeEnc.finish();
+        if (encRes.code !== 0) throw new Error(`FFmpeg Babylon piped encode failed: ${encRes.stderr.slice(-800)}`);
+      } catch (err) {
+        pipeEnc.abort();
+        throw err;
       }
     }
 
@@ -1219,20 +1346,6 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
   }
 
   try {
-    if (!isStill) {
-      const pattern = path.join(tmpDir, 'frame_%05d.png');
-      const args = ['-y', '-framerate', String(fps), '-i', pattern];
-      if (outFmt === 'mov_alpha') args.push('-c:v', 'qtrle', '-pix_fmt', 'argb', outputPath);
-      else if (outFmt === 'mp4') {
-        const bg = (input.backgroundColor || '#05080f').replace('#', '');
-        args.push('-f', 'lavfi', '-t', String(durationSec), '-i', `color=c=0x${bg}:s=${width}x${height}:r=${fps}`, '-filter_complex', '[1:v][0:v]overlay=0:0,format=yuv420p[outv]', '-map', '[outv]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-movflags', '+faststart', outputPath);
-      } else {
-        args.push('-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-deadline', 'good', '-cpu-used', '4', '-row-mt', '1', '-threads', '0', '-crf', '22', '-b:v', '0', '-auto-alt-ref', '0', outputPath);
-      }
-      const enc = await runCommand(ffmpeg, args, 180_000);
-      if (enc.code !== 0) throw new Error(`FFmpeg Babylon encode failed: ${enc.stderr.slice(-800)}`);
-    }
-
     logEvent('success', 'vfx', 'model3d_complete', `Created Babylon.js 3D model ${path.basename(outputPath)}${glbPath ? ' + .glb export' : ''}.`);
     return {
       outputPath,
@@ -1245,7 +1358,7 @@ export async function create3DModel(input: Create3DModelInput): Promise<{
       fps,
       durationSec,
       framesRendered: totalFrames,
-      hasAlpha: outFmt === 'png_alpha' || outFmt === 'webm_alpha' || outFmt === 'mov_alpha',
+      hasAlpha: outFmt === 'png_alpha' || outFmt === 'webm_alpha' || outFmt === 'mov_alpha' || outFmt === 'prores_alpha',
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

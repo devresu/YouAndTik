@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, Check, Download, RefreshCw, X } from 'lucide-react';
 import type { UpdateCheckResult, UpdateDownloadState } from '../types';
-import { bridgeApi, openExternalUrl, quitDesktopApp } from '../lib/bridge';
+import { bridgeApi, launchUpdateInstaller, openExternalUrl, quitDesktopApp } from '../lib/bridge';
 
 interface UpdatePromptProps {
   update: UpdateCheckResult;
@@ -16,8 +16,48 @@ export function UpdatePrompt({ update, onDismiss }: UpdatePromptProps) {
   const [dl, setDl] = useState<UpdateDownloadState | null>(null);
   const [showNotes, setShowNotes] = useState(false);
   const [starting, setStarting] = useState(false);
+  const handoffStartedRef = useRef(false);
 
   const isBusy = starting || dl?.phase === 'downloading' || dl?.phase === 'verifying';
+
+  async function triggerInstallerHandoff(next: UpdateDownloadState) {
+    if (handoffStartedRef.current) return;
+    if (next.phase === 'ready' && next.installerPath) {
+      handoffStartedRef.current = true;
+      setDl({ ...next, phase: 'launched' });
+      try {
+        await launchUpdateInstaller(next.installerPath);
+      } catch (err) {
+        handoffStartedRef.current = false;
+        setDl({
+          ...next,
+          phase: 'error',
+          error: err instanceof Error ? err.message : String(err),
+          shouldQuitApp: false,
+        });
+      }
+    } else if (next.phase === 'launched' && next.shouldQuitApp) {
+      handoffStartedRef.current = true;
+      window.setTimeout(() => {
+        quitDesktopApp().catch(() => {});
+      }, 600);
+    }
+  }
+
+  // Resume displaying an already active download if the dialog was closed and reopened
+  useEffect(() => {
+    bridgeApi
+      .getUpdateStatus()
+      .then((cur) => {
+        if (cur.phase !== 'idle') {
+          setDl(cur);
+          if (cur.phase === 'ready' || cur.phase === 'launched') {
+            triggerInstallerHandoff(cur);
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!dl || (dl.phase !== 'downloading' && dl.phase !== 'verifying')) return;
@@ -28,11 +68,9 @@ export function UpdatePrompt({ update, onDismiss }: UpdatePromptProps) {
         const next = await bridgeApi.getUpdateStatus();
         if (cancelled) return;
         setDl(next);
-        if (next.phase === 'launched' && next.shouldQuitApp) {
+        if (next.phase === 'ready' || next.phase === 'launched') {
           window.clearInterval(timer);
-          window.setTimeout(() => {
-            quitDesktopApp().catch(() => {});
-          }, 900);
+          triggerInstallerHandoff(next);
         }
       } catch {
         // transient poll error; keep retrying
@@ -47,13 +85,12 @@ export function UpdatePrompt({ update, onDismiss }: UpdatePromptProps) {
 
   async function handleUpdateNow() {
     setStarting(true);
+    handoffStartedRef.current = false;
     try {
       const next = await bridgeApi.installUpdate();
       setDl(next);
-      if (next.phase === 'launched' && next.shouldQuitApp) {
-        window.setTimeout(() => {
-          quitDesktopApp().catch(() => {});
-        }, 900);
+      if (next.phase === 'ready' || next.phase === 'launched') {
+        await triggerInstallerHandoff(next);
       }
     } catch (err) {
       setDl({
@@ -155,10 +192,10 @@ export function UpdatePrompt({ update, onDismiss }: UpdatePromptProps) {
             </div>
           )}
 
-          {dl?.phase === 'launched' && (
+          {(dl?.phase === 'ready' || dl?.phase === 'launched') && (
             <div className="flex items-center gap-2 rounded-xl border border-zinc-600 bg-ink-950 px-3.5 py-3 text-xs text-white">
               <Check className="h-4 w-4 shrink-0" />
-              <span>Installer launched. Closing YouAndTik to complete the update...</span>
+              <span>Installer verified &amp; launching. Closing YouAndTik to complete the update...</span>
             </div>
           )}
 

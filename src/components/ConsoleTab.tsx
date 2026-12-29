@@ -167,7 +167,7 @@ export function ConsoleTab({
           <div className="mt-3 flex items-baseline justify-between gap-3">
             <div>
               <div className="text-2xl font-semibold tracking-tight text-white">
-                {selfTestResult?.ok ? `${selfTestResult.tools.length} tools` : '38 tools'}
+                {selfTestResult?.ok ? `${selfTestResult.tools.length} tools` : '40 tools'}
               </div>
               <div className="mt-0.5 text-xs text-zinc-500">
                 {selfTestResult

@@ -171,3 +171,169 @@ export function sanitizeHexColor(input: string | undefined, fallback: string): s
   }
   return fallback;
 }
+
+export type HwVideoEncoder = 'h264_nvenc' | 'h264_qsv' | 'h264_amf' | 'h264_videotoolbox' | 'libx264';
+
+let cachedHwEncoder: HwVideoEncoder | null = null;
+
+/**
+ * Probes real GPU H.264 hardware encoders once per process (NVENC -> QSV -> AMF -> VideoToolbox)
+ * and falls back cleanly to libx264 CPU if no hardware encoder passes a real test render.
+ */
+export async function detectHardwareEncoder(force = false): Promise<HwVideoEncoder> {
+  if (cachedHwEncoder && !force) return cachedHwEncoder;
+  if (process.env.YOUANDTIK_DISABLE_HWACCEL === '1') {
+    cachedHwEncoder = 'libx264';
+    return cachedHwEncoder;
+  }
+  const ffmpeg = await requireFfmpeg();
+  const candidates: HwVideoEncoder[] =
+    process.platform === 'darwin'
+      ? ['h264_videotoolbox']
+      : ['h264_nvenc', 'h264_qsv', 'h264_amf'];
+
+  for (const enc of candidates) {
+    try {
+      const r = await runCommand(
+        ffmpeg,
+        ['-y', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.15:r=24', '-pix_fmt', 'yuv420p', '-c:v', enc, '-f', 'null', '-'],
+        6000
+      );
+      if (r.code === 0) {
+        cachedHwEncoder = enc;
+        return enc;
+      }
+    } catch {
+      // try next
+    }
+  }
+  cachedHwEncoder = 'libx264';
+  return cachedHwEncoder;
+}
+
+export function buildH264EncodeArgs(
+  encoder: HwVideoEncoder,
+  quality: 'draft_fast' | 'shorts_tiktok' | 'youtube_1080p' | 'youtube_4k' | 'high_bitrate' | 'cinema_master' = 'shorts_tiktok'
+): string[] {
+  const crf =
+    quality === 'draft_fast'
+      ? 26
+      : quality === 'cinema_master'
+      ? 14
+      : quality === 'high_bitrate' || quality === 'youtube_4k'
+      ? 17
+      : 20;
+
+  switch (encoder) {
+    case 'h264_nvenc':
+      return ['-c:v', 'h264_nvenc', '-preset', quality === 'draft_fast' ? 'p1' : quality === 'cinema_master' ? 'p6' : 'p4', '-rc', 'vbr', '-cq', String(crf), '-b:v', '0'];
+    case 'h264_qsv':
+      return ['-c:v', 'h264_qsv', '-preset', quality === 'draft_fast' ? 'veryfast' : 'faster', '-global_quality', String(crf)];
+    case 'h264_amf':
+      return ['-c:v', 'h264_amf', '-quality', quality === 'draft_fast' ? 'speed' : 'balanced', '-rc', 'cqp', '-qp_i', String(crf), '-qp_p', String(crf)];
+    case 'h264_videotoolbox':
+      return ['-c:v', 'h264_videotoolbox', '-q:v', quality === 'draft_fast' ? '50' : quality === 'cinema_master' ? '82' : '68'];
+    case 'libx264':
+    default: {
+      const preset = quality === 'draft_fast' ? 'ultrafast' : quality === 'cinema_master' ? 'slow' : quality === 'high_bitrate' || quality === 'youtube_4k' ? 'medium' : 'veryfast';
+      return ['-c:v', 'libx264', '-preset', preset, '-crf', String(crf)];
+    }
+  }
+}
+
+export async function runWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+  async function next() {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, () => next()));
+  return results;
+}
+
+export interface FfmpegFramePipe {
+  writeFrame: (pngBuffer: Buffer) => Promise<void>;
+  finish: () => Promise<CommandResult>;
+  abort: () => void;
+}
+
+/**
+ * Streams in-memory PNG frame buffers straight into FFmpeg stdin (`image2pipe`),
+ * encoding frames in parallel with rendering and eliminating temp frame disk I/O!
+ */
+export function startPngPipeEncoder(
+  ffmpegPath: string,
+  fps: number,
+  outputArgs: string[],
+  timeoutMs = 300_000
+): FfmpegFramePipe {
+  const args = ['-y', '-f', 'image2pipe', '-vcodec', 'png', '-framerate', String(fps), '-i', 'pipe:0', ...outputArgs];
+  const proc = spawn(ffmpegPath, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  let closed = false;
+  let exitCode = -1;
+  let spawnErr: Error | null = null;
+
+  const timer = setTimeout(() => {
+    try { proc.kill('SIGKILL'); } catch {}
+  }, timeoutMs);
+
+  const donePromise = new Promise<CommandResult>((resolve, reject) => {
+    proc.stdout.on('data', (d) => { stdout += d.toString(); });
+    proc.stderr.on('data', (d) => { stderr += d.toString(); });
+    proc.stdin.on('error', () => {
+      // Handled by process close/stderr
+    });
+    proc.on('error', (err) => {
+      spawnErr = err;
+      closed = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on('close', (code) => {
+      closed = true;
+      exitCode = code ?? -1;
+      clearTimeout(timer);
+      resolve({ stdout, stderr, code: exitCode });
+    });
+  });
+
+  return {
+    async writeFrame(pngBuffer: Buffer) {
+      if (spawnErr) throw spawnErr;
+      if (closed) throw new Error(`FFmpeg pipe closed early (code ${exitCode}): ${stderr.slice(-500)}`);
+      const ok = proc.stdin.write(pngBuffer);
+      if (!ok) {
+        await new Promise<void>((resolve) => {
+          const onDrain = () => { cleanup(); resolve(); };
+          const onClose = () => { cleanup(); resolve(); };
+          const cleanup = () => {
+            proc.stdin.off('drain', onDrain);
+            proc.off('close', onClose);
+          };
+          proc.stdin.on('drain', onDrain);
+          proc.on('close', onClose);
+        });
+      }
+    },
+    async finish() {
+      try { proc.stdin.end(); } catch {}
+      return donePromise;
+    },
+    abort() {
+      clearTimeout(timer);
+      try { proc.stdin.destroy(); } catch {}
+      try { proc.kill('SIGKILL'); } catch {}
+    },
+  };
+}

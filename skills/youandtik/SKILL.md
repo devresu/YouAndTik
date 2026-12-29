@@ -5,7 +5,7 @@ description: Record screen/webcam/mic, analyze music beats, generate neural voic
 
 # YouAndTik Studio Workflow
 
-Use the `youandtik` MCP server tools (38 tools) to handle real video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
+Use the `youandtik` MCP server tools (40 tools) to handle real AAA video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
 
 ## Recommended End-to-End Pipeline
 
@@ -20,16 +20,18 @@ Use the `youandtik` MCP server tools (38 tools) to handle real video production 
 
 3. **Create audio & timed narration**
    - **Voiceover:** call `generate_voiceover` (auto-selects ElevenLabs / OpenAI `gpt-4o-mini-tts` if keys are in `.env`, else upgraded native `en-US-BrianNeural` + natural sentence breath pauses + FFmpeg `studio_broadcast` vocal mastering EQ/de-ess/compressor!). Keep returned `audioPath` and `transcriptPath` (`.words.json`).
-   - **Huge SFX Library & Music:** call `generate_audio` (`45` offline procedural SFX including `vine_boom`, `airhorn`, `record_scratch`, `dramatic_dun`, `sad_trombone`, `boing`, `bonk`, `cash_register`, `level_up`, `laser_zap`, `glass_shatter`, `explosion`, `water_drop`, `splash`, etc. + `7` music beds), OR call `search_sfx` to search & download real CC sound effects across your local `sfx_library`, Freesound (if `FREESOUND_API_KEY`), and free Openverse Audio!
+   - **Speech-to-Text for Existing Recordings:** call `transcribe_audio` (uses local `faster-whisper`, local `whisper`, or `OPENAI_API_KEY`) to extract exact `.words.json` + `.srt` timestamps from any uploaded video/audio for synced captions!
+   - **Huge SFX Library, Music & Custom DSP Synth:** call `generate_audio` (`45` offline SFX + `7` music beds, OR pass `customDsp` JS stereo sample generator to synthesize ANY custom sound effect or musical synth at 44.1 kHz WAV!), OR call `search_sfx` across local `sfx_library`, Freesound, and free Openverse Audio!
    - **Images, Photos, GIFs, Memes, Stickers, B-Roll & Emojis:** call `search_media` (`kind: "any" | "image" | "photo" | "gif" | "sticker" | "meme" | "video" | "emoji"`). Searches local `reactions/` & `broll/` folders, Pexels/Pixabay (photos + MP4 B-roll with keys), Giphy (GIFs/stickers with key), **Imgflip** (free HD meme templates), **Openverse Images** (free, 800M+ CC photos/graphics/GIFs), **Wikimedia Commons** (free photos/logos/GIFs), and transparent **Twemoji** PNGs (placed last on `kind="any"` so real images come first). Pass `download=true` (and `removeBackground=true` for static PNG sticker cutouts), then overlay them in `edit_video` using `motion: "pop_in" | "bounce" | "shake_funny"`! Use `save_reaction_asset` to save custom user assets permanently.
    - Use `mix_audio_tracks` when you need standalone audio stems with sidechain ducking and `-14 LUFS` normalization.
 
 4. **Craft reusable custom effects OR render VFX, shaders & beat-reactive motion graphics**
    - **Reusable Custom FX Library (build your own tools/effects!):**
      - Call `craft_effect` to author, test-render (`validateRender: true` by default), and save a reusable custom effect to `%APPDATA%\YouAndTik\effects\<id>.json`:
-       - `kind="canvas_vfx"`: HTML/Canvas/SVG with `window.YTVFX` v2.2 auto-injected, `window.__PARAMS`, and `{{param}}` placeholders (must define `window.__setTime(tSec, frame, totalFrames, audio)`).
-       - `kind="glsl_shader"`: WebGL GLSL fragment shader (output premultiplied `vec4(col * alpha, alpha)`) with `{{param}}` placeholders.
-       - `kind="ffmpeg_filter"`: linear FFmpeg `-vf` filter chain (no `;`, `|`, newlines, or backticks) with `{{param}}` placeholders.
+       - `kind="canvas_vfx"`: HTML/Canvas/SVG with `window.YTVFX` v3.0 auto-injected, `window.__PARAMS`, and built-in `{{width}}`/`{{height}}`/`{{durationSec}}`/`{{fps}}` placeholders.
+       - `kind="glsl_shader"`: WebGL2/GLSL fragment shader (GLSL 100 or `#version 300 es`, optional `uniform sampler2D u_prevFrame;` for ping-pong fluid/trail feedback!).
+       - `kind="babylon_3d"`: custom Babylon.js 3D JS script (`customJs`).
+       - `kind="ffmpeg_filter"`: linear FFmpeg `-vf` filter chain.
      - Call `list_custom_effects` to browse saved effects before authoring duplicates.
      - Call `render_custom_effect` to render any saved effect with overridden `params`, optional `audioPath` beat reactivity, `motionBlurSamples`, or (for `ffmpeg_filter`) `inputVideoPath`.
      - Call `delete_custom_effect` to remove an effect and its preview image.
@@ -51,7 +53,8 @@ Use the `youandtik` MCP server tools (38 tools) to handle real video production 
 
 5. **Edit, composite, mask, beat-sync, split-screen & caption**
    - Call `create_split_screen` for `side_by_side`, `top_bottom`, `triple_stack`, or `grid_2x2` multi-video layouts with labels and dividers.
-   - Call `edit_video` to assemble clips non-destructively:
+   - **Unlimited Raw FFmpeg Escape Hatch (`run_ffmpeg`):** whenever you want a custom FFmpeg filtergraph, 3D LUT, optical flow, or complex multi-stream composite beyond `edit_video`'s parameters, call `run_ffmpeg` with a safe `args` array!
+   - Call `edit_video` to assemble clips non-destructively (GPU H.264 auto-accelerated + parallel 4-worker clip normalization, `lutPath` `.cube` LUTs, `customVideoFilter`/`customAudioFilter`, keyframed overlay `keyframes` + `rotationDeg`, `opticalFlowFps`, `freezeAtSec`/`freezeDurationSec`, `cinema_master` quality, up to `120fps`):
      - Auto jump-cut dead air with `removeSilence: true` (or `{ thresholdDb, minSilenceSec, paddingSec }`).
      - Reframe landscape recordings to vertical `9:16` using `fitMode: "blur_background"` (or `crop_center` / `fit_pad`).
      - Join clips with `transitionOut` (`fade`, `fadeblack`, `fadewhite`, `slideleft`, `slideright`, `wipeleft`, `wiperight`, `circleopen`, `pixelize`, `zoomin`, `dissolve`, `hblur`, etc.).

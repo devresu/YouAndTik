@@ -40,7 +40,7 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateDownloadState {
-  phase: 'idle' | 'downloading' | 'verifying' | 'launched' | 'error';
+  phase: 'idle' | 'downloading' | 'verifying' | 'ready' | 'launched' | 'error';
   targetVersion?: string;
   assetName?: string;
   bytesDownloaded: number;
@@ -288,26 +288,14 @@ async function computeSha256(filePath: string): Promise<string> {
   });
 }
 
-function launchInstaller(installerPath: string): void {
+function launchInstallerFallback(installerPath: string): void {
   if (process.platform === 'win32') {
-    const psExe = path.join(
-      process.env.SystemRoot || 'C:\\Windows',
-      'System32',
-      'WindowsPowerShell',
-      'v1.0',
-      'powershell.exe'
-    );
-    // Use env var + Start-Process so spaces/quotes in paths are safe and Windows UAC prompts properly.
-    const child = spawn(
-      fs.existsSync(psExe) ? psExe : 'powershell.exe',
-      ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', 'Start-Process -FilePath $env:YT_INSTALLER'],
-      {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        env: { ...process.env, YT_INSTALLER: installerPath },
-      }
-    );
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const child = spawn(comspec, ['/C', 'start', '""', installerPath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    });
     child.unref();
     return;
   }
@@ -362,7 +350,9 @@ export async function startUpdateInstall(): Promise<UpdateDownloadState> {
 
   const asset = check.asset;
   const safeName = path.basename(asset.name).replace(/[^a-zA-Z0-9._-]/g, '_');
-  const destPath = path.join(os.tmpdir(), `YouAndTik-update-${safeName}`);
+  const stem = safeName.replace(/\.exe$/i, '');
+  // Unique temp filename prevents EBUSY/EPERM collisions if a previous installer is still open or scanned by AV
+  const destPath = path.join(os.tmpdir(), `YouAndTik-update-${stem}-${Date.now()}.exe`);
 
   downloadState = {
     phase: 'downloading',
@@ -381,12 +371,20 @@ export async function startUpdateInstall(): Promise<UpdateDownloadState> {
   });
 
   activeInstallPromise = (async () => {
+    const controller = new AbortController();
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetStallTimer = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => controller.abort(), 45_000);
+    };
+    resetStallTimer();
     try {
       const res = await fetch(asset.downloadUrl, {
         headers: {
           'User-Agent': `YouAndTik-Desktop/${check.currentVersion}`,
         },
         redirect: 'follow',
+        signal: controller.signal,
       });
       if (!res.ok || !res.body) {
         throw new Error(`Download failed (HTTP ${res.status}).`);
@@ -395,17 +393,10 @@ export async function startUpdateInstall(): Promise<UpdateDownloadState> {
       const contentLen = Number(res.headers.get('content-length') || '0');
       if (contentLen > 0) downloadState.totalBytes = contentLen;
 
-      if (fs.existsSync(destPath)) {
-        try {
-          fs.unlinkSync(destPath);
-        } catch {
-          // ignore
-        }
-      }
-
       const out = fs.createWriteStream(destPath);
       const readable = Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>);
       readable.on('data', (chunk: Buffer) => {
+        resetStallTimer();
         downloadState.bytesDownloaded += chunk.length;
         if (downloadState.totalBytes > 0) {
           downloadState.percent = Math.min(99, Math.round((downloadState.bytesDownloaded / downloadState.totalBytes) * 100));
@@ -413,6 +404,7 @@ export async function startUpdateInstall(): Promise<UpdateDownloadState> {
       });
 
       await pipeline(readable, out);
+      if (stallTimer) clearTimeout(stallTimer);
 
       downloadState.phase = 'verifying';
       const stat = fs.statSync(destPath);
@@ -428,16 +420,24 @@ export async function startUpdateInstall(): Promise<UpdateDownloadState> {
       }
 
       downloadState.percent = 100;
-      downloadState.phase = 'launched';
-      downloadState.shouldQuitApp = true;
+      const runningInsideTauri = Boolean(process.env.YOUANDTIK_BRIDGE_TOKEN);
+      if (runningInsideTauri) {
+        // Hand off verified installer to Rust (`launch_update_installer`) so Rust cleanly kills bridge,
+        // unlocks Program Files\YouAndTik, spawns the visible NSIS installer detached, and exits!
+        downloadState.phase = 'ready';
+        downloadState.shouldQuitApp = true;
+      } else {
+        downloadState.phase = 'launched';
+        downloadState.shouldQuitApp = true;
+        launchInstallerFallback(destPath);
+      }
 
-      logEvent('success', 'system', 'update_ready', `Verified ${asset.name}; launching installer...`, {
+      logEvent('success', 'system', 'update_ready', `Verified ${asset.name}; ready to launch installer...`, {
         installerPath: destPath,
         sha256Verified: Boolean(asset.sha256),
       });
-
-      launchInstaller(destPath);
     } catch (err) {
+      if (stallTimer) clearTimeout(stallTimer);
       if (fs.existsSync(destPath)) {
         try {
           fs.unlinkSync(destPath);
@@ -445,7 +445,8 @@ export async function startUpdateInstall(): Promise<UpdateDownloadState> {
           // ignore
         }
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = rawMsg.toLowerCase().includes('abort') ? 'Update download stalled or timed out. Click Retry.' : rawMsg;
       downloadState = {
         ...downloadState,
         phase: 'error',

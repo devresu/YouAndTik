@@ -148,6 +148,82 @@ fn quit_app(app_handle: tauri::AppHandle) {
     app_handle.exit(0);
 }
 
+#[tauri::command]
+fn launch_update_installer(
+    installer_path: String,
+    state: State<'_, BridgeState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    let raw = PathBuf::from(&installer_path);
+    if !raw.is_file() {
+        return Err(format!("Installer file not found: {}", installer_path));
+    }
+    let ext_ok = raw
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("Refusing to launch non-executable update file.".to_string());
+    }
+    let canon_file = clean_path(
+        std::fs::canonicalize(&raw).map_err(|e| format!("Invalid installer path: {}", e))?,
+    );
+    let canon_tmp = clean_path(
+        std::fs::canonicalize(std::env::temp_dir())
+            .map_err(|e| format!("Failed resolving temp dir: {}", e))?,
+    );
+    if !canon_file
+        .to_string_lossy()
+        .to_lowercase()
+        .starts_with(&canon_tmp.to_string_lossy().to_lowercase())
+    {
+        return Err("Update installer must reside inside the system temp directory.".to_string());
+    }
+
+    // Stop the bundled Node bridge first so files inside Program Files\YouAndTik\mcp-server are unlocked before NSIS overwrites them.
+    if let Ok(mut guard) = state.child.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+        let mut cmd = Command::new(comspec);
+        cmd.raw_arg(r#"/C ping 127.0.0.1 -n 2 >NUL & start "" "%YT_UPDATE_EXE%""#)
+            .env("YT_UPDATE_EXE", &canon_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        cmd.spawn()
+            .map_err(|e| format!("Failed launching installer: {}", e))?;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new(&canon_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed launching installer: {}", e))?;
+    }
+
+    // Exit cleanly so youandtik.exe unlocks before the installer runs ~1s later.
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        app_handle.exit(0);
+    });
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let port = std::env::var("YOUANDTIK_BRIDGE_PORT")
@@ -175,7 +251,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_bridge_info, restart_bridge, quit_app])
+        .invoke_handler(tauri::generate_handler![get_bridge_info, restart_bridge, quit_app, launch_update_installer])
         .build(tauri::generate_context!())
         .expect("error while building YouAndTik");
 
