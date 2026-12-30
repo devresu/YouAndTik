@@ -4,7 +4,7 @@ Turn **Claude Code**, **Claude Desktop**, and **Google Antigravity** into a comp
 
 Ships as:
 - **Universal AI Skill & Plugin** (compatible with **Claude Code** via `.claude-plugin/` + `skills/youandtik/SKILL.md` and **Google Antigravity** via `plugin.json` + `skills/youandtik/SKILL.md`).
-- **40-Tool Stdio MCP Server** (`mcp-server/dist/index.js`).
+- **41-Tool Stdio MCP Server** (`mcp-server/dist/index.js`, modern MCP `registerTool` + tool annotations, optional 15-tool `slim` mode).
 - **Monochrome Tauri v2 Desktop App** with **2 clean tabs**: **Console** (live SSE tool log, self-test, copyable agent configs) and **Management** (click **YouTube** or **TikTok** to sign straight into your account via your default browser — no OAuth API keys required).
 
 ---
@@ -47,7 +47,7 @@ Every animation below was **generated directly by YouAndTik's own MCP tools** �
 
 ```mermaid
 flowchart LR
-  A["Claude Code / Claude Desktop / Antigravity"] -- "MCP (stdio JSON-RPC)" --> B["YouAndTik MCP Server (40 tools)"]
+  A["Claude Code / Claude Desktop / Antigravity"] -- "MCP (stdio JSON-RPC)" --> B["YouAndTik MCP Server (41 tools)"]
   B --> C["Recorder (FFmpeg gdigrab + dshow)"]
   B --> D["Audio Studio (edge-tts + WAV Synth + Mixer)"]
   B --> E["VFX Engine + 3D Studio (Babylon.js + Blender)"]
@@ -58,7 +58,7 @@ flowchart LR
   I -- "Manage Accounts & Sign-In" --> G
 ```
 
-1. **AI agents talk over stdio MCP** (`mcp-server/dist/index.js`) using 40 real, strongly typed tools. Zero stdout pollution — every action logs cleanly to `%APPDATA%\YouAndTik\events.jsonl`.
+1. **AI agents talk over stdio MCP** (`mcp-server/dist/index.js`) using 41 real, strongly typed tools with modern MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `openWorldHint`). Zero stdout pollution — every action logs cleanly to `%APPDATA%\YouAndTik\events.jsonl`.
 2. **The Desktop App** (Tauri v2 + React) spawns a per-session Bearer-authenticated local bridge that streams those events live over SSE into the **Console** tab so you can watch every render, recording, caption pass, and upload in real time.
 3. **No API keys needed to connect accounts:** in **Management**, you click **YouTube** or **TikTok** and sign in directly using your **default Chromium browser** (e.g., Helium, Chrome, Brave, Vivaldi, Edge) inside an isolated profile folder (`%APPDATA%\YouAndTik\profiles\<accountId>`). Your password is never seen by YouAndTik; only the isolated browser session is stored locally (and deleted if you disconnect). Optional OAuth API mode (`YOUTUBE_CLIENT_ID` / `TIKTOK_CLIENT_KEY` in `.env`) is tucked inside a collapsed *Advanced* drawer for power users.
 
@@ -73,7 +73,7 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 | **Record** | Bundled `ffmpeg` (`gdigrab` + `dshow`) | Captures desktop screen, window/region, webcam, mic, or **screen + webcam PiP + mic** simultaneously. Supports fixed duration or clean `start`/`stop` (sends `q` so MP4 finalizes cleanly). |
 | **Jump-Cuts** | FFmpeg `silencedetect` | Finds pauses/dead air, pads consonants so speech never clips, merges overlapping keep-segments, and cuts dead air automatically while preserving transitions. |
 | **Reframe & Crop** | FFmpeg `scale` / `crop` / `boxblur` | Converts between `9:16`, `16:9`, `1:1`, `4:5`, or custom dimensions with `crop_center`, `blur_background` (blurred zoomed fill behind sharp foreground), `fit_pad`, or exact pixel crops. |
-| **Transitions & Grade** | FFmpeg `xfade` + `acrossfade` + `eq` / `colorbalance` / `curves` | 17 smooth transitions (`slideleft`, `fadeblack`, `wipeleft`, `circleopen`, `pixelize`, `zoomin`, `dissolve`, etc.) + 13 color presets (`auto_enhance`, `cinematic_teal_orange`, `moody_dark`, `cyberpunk_neon`, `vintage_film`, `noir_bw`, `duotone_bw_red`, `sunset_glow`, `arctic_cool`, `pastel_soft`, `high_contrast_punch`, etc.) + vignette, grain, sharpness. |
+| **Transitions & Mastering** | `create_transition` + FFmpeg `xfade` / `maskedmerge` + WebGL2 | **Create your own transitions** via `create_transition`: **12 alpha stinger wipes** (`neon_slash`, `liquid_ink`, `shutter_blades`, `glitch_tear`, `light_leak_burn`, `branded_wipe`, `glass_shatter`, etc.), **10 grayscale luma mattes** (`ink_bleed`, `brush_sweep`, `liquid_wave`, `film_burn_matte`, etc. blended in full-range RGB `maskedmerge`), and **12 true 2-clip WebGL2 GL-Transitions** (`whip_blur`, `zoom_through`, `liquid_morph`, `rgb_glitch_warp`, `swirl_vortex`, `cube_3d`, `film_burn`, etc. + custom GLSL!) with auto-synced SFX. Inside `edit_video`: **all 57 FFmpeg `xfade` transitions**, **12 cinema motion cuts** (`whip_left`/`right`/`up`/`down`, `zoom_in_blur`, `flash_white_cut`, `glitch_cut`, `spin_cw`), lip-sync-accurate **J-cut / L-cut audio overlaps**, smooth `qsin` audio crossfades, **Rec.709 (`bt709`) color tags**, and **48 kHz stereo AAC** mastering. |
 | **Long Footage Scanner** | Streaming FFmpeg 4kHz PCM + `-skip_frame nokey` | `scan_long_footage` chews through **hours of gameplay/VOD/podcast footage in seconds/minutes**, ranks hype reactions & action cuts, creates one stamped contact sheet PNG, and exports lossless `-c copy` highlight clips. |
 | **Voiceover (Studio Mastered)** | ElevenLabs / OpenAI / Upgraded `edge-tts` + FFmpeg EQ | Auto-uses `ELEVENLABS_API_KEY` or `OPENAI_API_KEY` when configured; otherwise uses native `en-US-BrianNeural` with **natural sentence breath pauses + broadcast EQ/warmth/de-ess/compression mastering** (`studio_broadcast`, `warm_podcast`, `crisp_creator`, `cinematic_trailer`, `raw`). |
 | **Huge SFX Library & Music** | 45 Offline Presets + `search_sfx` | 45 built-in copyright-free stereo WAV SFX (incl. `vine_boom`, `airhorn`, `record_scratch`, `dramatic_dun`, `sad_trombone`, `boing`, `bonk`, `explosion`, `splash`, etc.) + 7 music styles, **plus `search_sfx`** (local `sfx_library`, Freesound 600k+, and free zero-key Openverse Audio!). |
@@ -86,7 +86,7 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 | **3D Models & Cinema Studio** | Babylon.js 9.40 + Optional Blender (`create_3d_model`, `render_with_blender`) | Zero-disk piped offline PBR 3D studio (**Babylon.js 9.40** ACES + softbox IBL + FXAA + bloom) **plus optional real Blender** (`EEVEE` / GPU-auto `CYCLES` + OpenImageDenoise + Compositor Fog-Glow Bloom + Depth-of-Field bokeh). Includes **7 cinema camera moves** (`orbit_360`, `dolly_in`, `crane_up`, `low_hero_pan`, `handheld_drift`), reflective studio floors, 3D atmosphere particles (`dust_motes`, `sparks`, `bubbles`, `snow`), 26 PBR materials, 18 stackable 1024×1024 procedural textures, `.blend`/`.fbx`/`.glb` imports, custom JS/`bpy`, `prores_alpha`, 4-angle QA sheets, and `.glb` export. |
 | **Unlimited Editing, GPU & Escape Hatch** | GPU H.264 (NVENC/QSV/AMF) + Parallel Clips + `run_ffmpeg` | Auto-detects GPU hardware encoders (`h264_nvenc`, `h264_qsv`, `h264_amf`, `h264_videotoolbox`) with CPU fallback, normalizes up to 4 clips in parallel, supports **keyframed overlay animation**, **3D LUT `.cube` grading**, **optical-flow slow-mo**, **freeze frames**, `customVideoFilter`/`customAudioFilter`, `cinema_master` quality, `transcribe_audio` (Whisper word timestamps), custom JS stereo DSP sound design (`customDsp`), and **`run_ffmpeg`** for unlimited raw FFmpeg filtergraphs. |
 | **Custom FX Library (Craft Your Own Tools)** | `%APPDATA%\YouAndTik\effects\*.json` + Chromium/FFmpeg | `craft_effect`, `list_custom_effects`, `render_custom_effect`, and `delete_custom_effect` let the AI **build, validate with a live preview PNG, save, parameterize, and reuse** its own `canvas_vfx`, `glsl_shader`, and `ffmpeg_filter` effects with `{{param}}` / `window.__PARAMS`. |
-| **Visual QA, Thumbnails & Publishing** | FFmpeg `xstack` + Chromium + Studio uploaders | Extracts PNG keyframes + tiled contact sheets, renders `1280x720` thumbnails (`left_bold`, `center_impact`, `split_contrast`, or full `custom_html`), and **uploads custom thumbnails / TikTok covers in both browser sign-in mode and OAuth API mode**. |
+| **Visual QA, Thumbnails & Reliable Publishing** | FFmpeg `xstack` + Chromium + Preflight + Graceful CDP | Extracts PNG keyframes + tiled contact sheets, renders `1280x720` thumbnails, runs automatic **upload preflight** (FFprobe validation + thumbnail >2 MB auto-compression + YouTube tag sanitization), uses **graceful CDP `Browser.close`** so saved Google/TikTok sessions persist cleanly, handles monetized 4-step YouTube Studio & TikTok `"Continue to post?"` modals, verifies publish confirmation, and captures diagnostic screenshots if a CAPTCHA/2FA prompt blocks upload. |
 
 > You can also hand **any existing recording** (`.mp4`, `.mov`, `.mkv`, etc.) straight to the AI and ask it to cut dead air, reframe to vertical, add captions/music/VFX, create a thumbnail, and post it.
 
@@ -96,7 +96,7 @@ Every edit is **real media processing** — zero mocks, zero fake outputs:
 
 ### 1. Download & Install the App
 1. Go to the **[Releases page](https://github.com/devresu/YouAndTik/releases/latest)**.
-2. Download **`YouAndTik_4.0.0_x64-setup.exe`** and run the installer (bundles the desktop app, the full **40-tool MCP server**, FFmpeg, FFprobe, Babylon.js 9.40, and `playwright-core` — no extra cloning or `npm install` required).
+2. Download **`YouAndTik_4.1.0_x64-setup.exe`** and run the installer (bundles the desktop app, the full **41-tool MCP server**, FFmpeg, FFprobe, Babylon.js 9.40, and `playwright-core` — no extra cloning or `npm install` required).
    - **Prerequisites:** **Node.js 20+** (to run the bundled MCP server) and any **Chromium-based browser** (Chrome, Helium, Brave, Vivaldi, or Edge). Optional: `pip install edge-tts` for neural voiceovers (Windows built-in voices work offline as a fallback).
 
 ### 2. Sign In to YouTube or TikTok (No API Keys Needed)
@@ -186,7 +186,7 @@ Copy-Item -Force -Recurse "skills\youandtik\*" "$env:USERPROFILE\.claude\skills\
      }
    }
    ```
-   *(Optional: omit `"env"` to load all **40 tools** with lean schemas, or keep `"YOUANDTIK_MODE": "slim"` to load only the **14 core tools** for maximum Claude Pro 5-hour session runway!)*
+   *(Optional: omit `"env"` to load all **41 tools** with lean schemas, or keep `"YOUANDTIK_MODE": "slim"` to load only the **15 core tools** for maximum Claude Pro 5-hour session runway!)*
 3. Restart Claude Desktop. *(Or open the YouAndTik desktop app → **Console** tab and click **Copy** with the exact paths pre-filled!)*
 
 ---

@@ -5,10 +5,11 @@ import { getDataDir } from './config.js';
 import { getStudioSubdir, requireFfmpeg, runCommand, safeFileName } from './media-bin.js';
 import { logEvent } from './store.js';
 import { create3DModel } from './model3d.js';
+import { createTransition } from './transitions.js';
 import { createVfxAnimation } from './vfx.js';
 import { inspectVideo, type VideoInspection } from './video.js';
 
-export type CustomEffectKind = 'canvas_vfx' | 'glsl_shader' | 'ffmpeg_filter' | 'babylon_3d';
+export type CustomEffectKind = 'canvas_vfx' | 'glsl_shader' | 'ffmpeg_filter' | 'babylon_3d' | 'transition';
 
 export interface EffectParamDef {
   name: string;
@@ -182,6 +183,33 @@ export async function craftEffect(input: CraftEffectInput): Promise<{
           outputFormat: 'png_alpha',
           createPreviewSheet: true,
           outputPath: path.join(tmp, `${id}.png`),
+        });
+        previewPath = rendered.previewSheetPath;
+        validated = true;
+      } else if (input.kind === 'transition') {
+        const aspect = defaultHeight > defaultWidth ? { w: 270, h: 480 } : { w: 480, h: 270 };
+        const valParams: Record<string, string | number | boolean> = {
+          width: aspect.w,
+          height: aspect.h,
+          durationSec: 0.6,
+          fps: 15,
+          ...resolvedDefaults,
+        };
+        const isGlsl = /\bvoid\s+main\s*\(/.test(code) && !/<(html|canvas|script|div)/i.test(code);
+        const trMode = valParams.mode === 'luma_matte' ? 'luma_matte' : 'stinger';
+        const rendered = await createTransition({
+          mode: trMode,
+          preset: isGlsl ? 'custom_shader' : 'custom_html',
+          width: aspect.w,
+          height: aspect.h,
+          fps: 15,
+          durationSec: 0.6,
+          accentColor: typeof valParams.color === 'string' ? valParams.color : '#00F5FF',
+          fragmentShader: isGlsl ? substituteParams(code, valParams, true) : undefined,
+          customHtml: !isGlsl ? injectParamsIntoHtml(code, valParams) : undefined,
+          includeSfx: false,
+          createPreviewSheet: true,
+          outputPath: path.join(tmp, `${id}.${trMode === 'luma_matte' ? 'mp4' : 'webm'}`),
         });
         previewPath = rendered.previewSheetPath;
         validated = true;
@@ -366,6 +394,34 @@ export async function renderCustomEffect(input: {
       outputPath,
     });
     return { effectId: rec.id, kind: rec.kind, outputPath, inspection, paramsUsed };
+  }
+
+  if (rec.kind === 'transition') {
+    const isGlsl = /\bvoid\s+main\s*\(/.test(rec.code) && !/<(html|canvas|script|div)/i.test(rec.code);
+    const trMode = paramsUsed.mode === 'luma_matte' ? 'luma_matte' : 'stinger';
+    const rendered = await createTransition({
+      mode: trMode,
+      preset: isGlsl ? 'custom_shader' : 'custom_html',
+      durationSec: renderDur,
+      width: renderW,
+      height: renderH,
+      fps: renderFps,
+      outputFormat: input.outputFormat ?? (trMode === 'luma_matte' ? 'mp4' : 'webm_alpha'),
+      accentColor: typeof paramsUsed.color === 'string' ? paramsUsed.color : '#00F5FF',
+      fragmentShader: isGlsl ? substituteParams(rec.code, paramsUsed, true) : undefined,
+      customHtml: !isGlsl ? injectParamsIntoHtml(rec.code, paramsUsed) : undefined,
+      includeSfx: paramsUsed.includeSfx !== false,
+      createPreviewSheet: input.createPreviewSheet ?? true,
+      outputFileName: input.outputFileName || `${rec.id}-${Date.now()}`,
+      outputPath: input.outputPath,
+    });
+    return {
+      effectId: rec.id,
+      kind: rec.kind,
+      outputPath: rendered.outputPath,
+      previewSheetPath: rendered.previewSheetPath,
+      paramsUsed,
+    };
   }
 
   if (rec.kind === 'babylon_3d') {

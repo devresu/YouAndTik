@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import {
   analyzeAudioQuality,
@@ -58,6 +59,7 @@ import {
   queryTikTokCreatorInfo,
   uploadTikTokVideo,
 } from './core/tiktok.js';
+import { createTransition, type CreateTransitionInput } from './core/transitions.js';
 import {
   buildAssCaptions,
   createThumbnail,
@@ -80,6 +82,7 @@ const SLIM_TOOLS = new Set([
   'generate_audio',
   'search_media',
   'create_vfx_animation',
+  'create_transition',
   'create_3d_model',
   'create_thumbnail',
   'edit_video',
@@ -88,6 +91,14 @@ const SLIM_TOOLS = new Set([
   'upload_youtube_video',
   'upload_tiktok_video',
 ]);
+
+// Modern MCP 2025/2026 tool annotations (helps Claude Desktop / Claude Code / Antigravity distinguish read-only vs publish/destructive tools)
+const READ_ONLY: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const READ_NET: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
+const CREATE_LOCAL: ToolAnnotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+const SEARCH_NET: ToolAnnotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+const DESTRUCTIVE_LOCAL: ToolAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
+const PUBLISH_EXT: ToolAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 
 // Compact JSON (no pretty-print indentation) saves ~35% output tokens on every tool response!
 function okJson(payload: unknown) {
@@ -105,7 +116,7 @@ function errJson(err: unknown) {
 
 const server = new McpServer({
   name: 'youandtik',
-  version: '4.0.0',
+  version: '4.1.0',
 });
 
 let registeredCount = 0;
@@ -114,11 +125,20 @@ function registerTool<T extends z.ZodRawShape>(
   name: string,
   description: string,
   shape: T,
+  annotations: ToolAnnotations,
   handler: (params: z.infer<z.ZodObject<T>>) => Promise<ReturnType<typeof okJson> | ReturnType<typeof errJson>>
 ) {
   if (IS_SLIM_MODE && !SLIM_TOOLS.has(name)) return;
   registeredCount += 1;
-  server.tool(name, description, shape, handler as never);
+  server.registerTool(
+    name,
+    {
+      description,
+      inputSchema: shape,
+      annotations,
+    },
+    handler as never
+  );
 }
 
 // Compact passthrough object factory — cuts ~70% schema token overhead while preserving full Claude compatibility (zero $ref/patternProperties)
@@ -132,6 +152,7 @@ registerTool(
   {
     platform: z.enum(['youtube', 'tiktok']).optional(),
   },
+  READ_ONLY,
   async ({ platform }) => {
     try {
       const accounts = listPublicAccounts(platform);
@@ -158,6 +179,7 @@ registerTool(
   'get_account_status',
   'Verify a connected YouTube/TikTok account live.',
   { accountId: z.string() },
+  READ_NET,
   async ({ accountId }) => {
     try {
       const raw = getAccountById(accountId);
@@ -177,6 +199,7 @@ registerTool(
   'check_video_tools',
   'Check FFmpeg/FFprobe availability and output folders.',
   {},
+  READ_ONLY,
   async () => {
     try {
       return okJson(await checkVideoTools());
@@ -190,6 +213,7 @@ registerTool(
   'list_recent_activity',
   'Read recent logged studio activity events.',
   { limit: z.number().int().min(1).max(100).default(15) },
+  READ_ONLY,
   async ({ limit }) => {
     try {
       const events = readRecentEvents(limit).map((e) => ({
@@ -212,6 +236,7 @@ registerTool(
   'list_capture_devices',
   'List webcams, microphones, virtual audio cables, and screen capture support.',
   {},
+  READ_ONLY,
   async () => {
     try {
       return okJson(await listCaptureDevices());
@@ -240,6 +265,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       if (params.action === 'status') return okJson({ activeRecordings: getRecordingStatus() });
@@ -261,6 +287,7 @@ registerTool(
     minSilenceSec: z.number().min(0.15).max(10).default(0.45),
     paddingSec: z.number().min(0).max(0.5).default(0.08),
   },
+  READ_ONLY,
   async ({ filePath, thresholdDb, minSilenceSec, paddingSec }) => {
     try {
       return okJson(await detectSilence(filePath, thresholdDb, minSilenceSec, paddingSec));
@@ -280,6 +307,7 @@ registerTool(
     downloadIndex: z.number().int().min(0).default(0),
     maxDurationSec: z.number().positive().max(120).optional(),
   },
+  SEARCH_NET,
   async (params) => {
     try {
       return okJson(await searchSfx(params));
@@ -301,6 +329,7 @@ registerTool(
     removeBackground: z.boolean().default(false),
     bgTolerance: z.number().min(10).max(120).default(42),
   },
+  SEARCH_NET,
   async (params) => {
     try {
       return okJson(await searchMedia(params));
@@ -320,6 +349,7 @@ registerTool(
     removeBackground: z.boolean().default(false),
     bgTolerance: z.number().min(10).max(120).default(42),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await saveReactionAsset(params));
@@ -342,6 +372,7 @@ registerTool(
     createContactSheet: z.boolean().default(true),
     exportTopClipsDir: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await scanLongFootage(params));
@@ -361,6 +392,7 @@ registerTool(
     timestampsSec: z.array(z.number().min(0)).optional(),
     createContactSheet: z.boolean().default(true),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await extractFrames(params));
@@ -379,6 +411,7 @@ registerTool(
     localeFilter: z.string().optional(),
     limit: z.number().int().min(1).max(120).default(20),
   },
+  READ_ONLY,
   async ({ localeFilter, limit }) => {
     try {
       const res = await listVoices(localeFilter);
@@ -407,6 +440,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async ({ includeWords, ...params }) => {
     try {
       const res = await generateVoiceover(params);
@@ -435,6 +469,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await generateProceduralAudio(params as GenerateAudioInput));
@@ -456,6 +491,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await mixAudioTracks(params as unknown as Parameters<typeof mixAudioTracks>[0]));
@@ -473,6 +509,7 @@ registerTool(
     format: z.enum(['wav', 'mp3', 'm4a']).default('wav'),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async ({ videoPath, format, outputPath }) => {
     try {
       return okJson(await extractAudioFromVideo(videoPath, format, outputPath));
@@ -486,6 +523,7 @@ registerTool(
   'analyze_audio',
   'Measure LUFS, true peak, clipping, silence %, and mastering recommendations.',
   { filePath: z.string() },
+  READ_ONLY,
   async ({ filePath }) => {
     try {
       return okJson(await analyzeAudioQuality(filePath));
@@ -504,6 +542,7 @@ registerTool(
     maxDurationSec: z.number().positive().max(300).optional(),
     beatSensitivity: z.number().min(0.6).max(2.2).optional(),
   },
+  READ_ONLY,
   async ({ filePath, fps, maxDurationSec, beatSensitivity }) => {
     try {
       const result = await analyzeAudioBeats(filePath, { fps, maxDurationSec, beatSensitivity });
@@ -521,7 +560,7 @@ registerTool(
   }
 );
 
-/* ---------------- 4. VFX, 3D, Captions & Thumbnails ---------------- */
+/* ---------------- 4. VFX, Transitions, 3D, Captions & Thumbnails ---------------- */
 
 registerTool(
   'create_vfx_animation',
@@ -551,11 +590,54 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await createVfxAnimation(params as CreateVfxInput));
     } catch (err) {
       logEvent('error', 'vfx', 'vfx_error', err instanceof Error ? err.message : String(err));
+      return errJson(err);
+    }
+  }
+);
+
+registerTool(
+  'create_transition',
+  'Create cinema transitions offline with auto-synced SFX & preview sheet: mode="stinger" (12 alpha overlays: neon_slash|liquid_ink|shutter_blades|glitch_tear|light_leak_burn|geometric_tiles|branded_wipe|zoom_tunnel|smoke_billow|comic_halftone|glass_shatter|whip_streak + custom_html/custom_shader), mode="luma_matte" (10 grayscale maskedmerge mattes: ink_bleed|brush_sweep|radial_burst|diagonal_stripes|liquid_wave|pixel_blocks|diamond_grid|film_burn_matte|glitch_blocks|iris_portal), or mode="shader_blend" (true 2-clip WebGL2 GL-Transitions: whip_blur|zoom_through|liquid_morph|rgb_glitch_warp|swirl_vortex|flash_bloom|cube_3d|ripple_wave|film_burn|radial_blur|cross_warp|dream_dissolve + custom GLSL).',
+  {
+    mode: z.enum(['stinger', 'luma_matte', 'shader_blend']).default('stinger'),
+    preset: z.string().optional(),
+    direction: z.enum(['left', 'right', 'up', 'down', 'in', 'out']).default('right'),
+    durationSec: z.number().min(0.2).max(4.0).optional(),
+    fps: z.number().int().min(15).max(60).default(30),
+    width: z.number().int().min(128).max(3840).optional(),
+    height: z.number().int().min(128).max(3840).optional(),
+    cutPoint: z.number().min(0.25).max(0.75).default(0.5),
+    primaryColor: z.string().optional(),
+    secondaryColor: z.string().optional(),
+    accentColor: z.string().optional(),
+    title: z.string().optional(),
+    subtitle: z.string().optional(),
+    logoPath: z.string().optional(),
+    intensity: z.number().min(0.3).max(2.0).default(1.0),
+    outputFormat: z.enum(['webm_alpha', 'mov_alpha', 'prores_alpha', 'mp4']).optional(),
+    customHtml: z.string().optional(),
+    fragmentShader: z.string().optional().describe('For shader_blend: vec4 transition(vec2 uv) sampling u_from/u_to with u_progress; or full #version 300 es shader'),
+    clipAPath: z.string().optional().describe('Required for mode="shader_blend"'),
+    clipBPath: z.string().optional().describe('Required for mode="shader_blend"'),
+    joinFullClips: z.boolean().default(true),
+    includeSfx: z.boolean().optional(),
+    sfxPreset: z.string().optional(),
+    createPreviewSheet: z.boolean().default(true),
+    outputFileName: z.string().optional(),
+    outputPath: z.string().optional(),
+  },
+  CREATE_LOCAL,
+  async (params) => {
+    try {
+      return okJson(await createTransition(params as unknown as CreateTransitionInput));
+    } catch (err) {
+      logEvent('error', 'vfx', 'transition_error', err instanceof Error ? err.message : String(err));
       return errJson(err);
     }
   }
@@ -577,6 +659,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await createSplitScreen(params as unknown as Parameters<typeof createSplitScreen>[0]));
@@ -598,6 +681,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(exportSubtitlesFile({ ...params, captions: params.captions as CaptionOptions }));
@@ -613,6 +697,7 @@ registerTool(
   {
     chapters: z.array(anyObj('{startSec,title}')),
   },
+  READ_ONLY,
   async ({ chapters }) => {
     try {
       return okJson(generateYouTubeChapters(chapters as Array<{ startSec: number; title: string }>));
@@ -632,6 +717,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async ({ captions, width, height, outputFileName, outputPath }) => {
     try {
       const caps = captions as CaptionOptions;
@@ -649,11 +735,11 @@ registerTool(
 
 registerTool(
   'craft_effect',
-  'Author, validate, and save a reusable custom effect (canvas_vfx, glsl_shader, babylon_3d, or ffmpeg_filter) with {{param}} & {{width}}/{{height}}.',
+  'Author, validate, and save a reusable custom effect or transition (canvas_vfx, glsl_shader, babylon_3d, ffmpeg_filter, or transition) with {{param}} & {{width}}/{{height}}.',
   {
     id: z.string().min(2).max(48),
     name: z.string().min(1).max(80),
-    kind: z.enum(['canvas_vfx', 'glsl_shader', 'ffmpeg_filter', 'babylon_3d']),
+    kind: z.enum(['canvas_vfx', 'glsl_shader', 'ffmpeg_filter', 'babylon_3d', 'transition']),
     description: z.string().min(1).max(400),
     tags: z.array(z.string()).max(12).optional(),
     params: z.array(anyObj('{name,type:string|number|color|boolean,default,description?}')).optional(),
@@ -664,6 +750,7 @@ registerTool(
     defaultFps: z.number().int().min(12).max(60).optional(),
     validateRender: z.boolean().default(true),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       const res = await craftEffect(params as unknown as Parameters<typeof craftEffect>[0]);
@@ -683,11 +770,12 @@ registerTool(
 
 registerTool(
   'list_custom_effects',
-  'List saved effects in your FX Library (omits raw code by default to save tokens).',
+  'List saved effects/transitions in your FX Library (omits raw code by default to save tokens).',
   {
-    kind: z.enum(['canvas_vfx', 'glsl_shader', 'ffmpeg_filter', 'babylon_3d']).optional(),
+    kind: z.enum(['canvas_vfx', 'glsl_shader', 'ffmpeg_filter', 'babylon_3d', 'transition']).optional(),
     includeCode: z.boolean().default(false),
   },
+  READ_ONLY,
   async ({ kind, includeCode }) => {
     try {
       const raw = listCustomEffects(kind);
@@ -703,7 +791,7 @@ registerTool(
 
 registerTool(
   'render_custom_effect',
-  'Render a saved FX Library effect with optional param overrides, audioPath reactivity, or inputVideoPath (for ffmpeg_filter).',
+  'Render a saved FX Library effect or transition with optional param overrides, audioPath reactivity, or inputVideoPath (for ffmpeg_filter).',
   {
     id: z.string(),
     params: z.record(z.union([z.string(), z.number(), z.boolean()])).optional(),
@@ -720,6 +808,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await renderCustomEffect(params));
@@ -734,6 +823,7 @@ registerTool(
   'delete_custom_effect',
   'Delete a saved custom effect from your FX Library.',
   { id: z.string() },
+  DESTRUCTIVE_LOCAL,
   async ({ id }) => {
     try {
       return okJson(deleteCustomEffect(id));
@@ -780,6 +870,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await create3DModel(params as unknown as Create3DModelInput));
@@ -821,6 +912,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       const info = detectBlender();
@@ -852,6 +944,7 @@ registerTool(
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await createThumbnail(params));
@@ -865,9 +958,9 @@ registerTool(
 
 registerTool(
   'edit_video',
-  'GPU-accelerated parallel timeline editor: jump-cuts, speed/optical-flow/freeze, transitions, grades + .cube LUT + custom filters, keyframed overlays, blurs/spotlights, beat-sync VFX, ASS captions, waveform, progressBar, and -14 LUFS ducked audio.',
+  'GPU-accelerated Rec.709/48kHz parallel timeline editor: jump-cuts, speed/optical-flow/mid-clip freeze, 57 xfade + 12 cinema transitions (whip_left/right/up/down, zoom_in_blur, flash_white_cut, glitch_cut, spin_cw), custom alpha stingers (transitionStingerPath), luma mattes (transitionMattePath), J/L-cut audio overlaps (jCutSec/lCutSec), auto transition SFX, grades + .cube LUT, keyframed overlays, blurs/spotlights, beat-sync VFX, ASS captions, waveform, progressBar, and -14 LUFS ducked audio.',
   {
-    clips: z.array(anyObj('{path?,durationSec?,backgroundColor?,startSec?,endSec?,speed?,reverse?,flipH?,flipV?,rotateDeg?,mute?,volume?,kenBurns?,opticalFlowFps?,freezeAtSec?,freezeDurationSec?,crop?,removeSilence?,transitionOut?,transitionDurationSec?}')),
+    clips: z.array(anyObj('{path?,durationSec?,backgroundColor?,startSec?,endSec?,speed?,reverse?,flipH?,flipV?,rotateDeg?,mute?,volume?,kenBurns?,opticalFlowFps?,freezeAtSec?,freezeDurationSec?,crop?,removeSilence?,transitionOut?,transitionDurationSec?,transitionStingerPath?,transitionCutPoint?,transitionMattePath?,transitionXfadeExpr?,transitionSfx?:auto|none|whoosh|swipe_fast|glitch|impact_boom|path,transitionSfxVolume?,jCutSec?,lCutSec?}')),
     format: z.enum(['vertical_9x16', 'landscape_16x9', 'square_1x1', 'portrait_4x5', 'custom']).default('vertical_9x16'),
     width: z.number().int().optional(),
     height: z.number().int().optional(),
@@ -902,10 +995,12 @@ registerTool(
     sfxEvents: z.array(anyObj('{path,atSec,volume?}')).optional(),
     denoiseOriginalAudio: z.boolean().optional(),
     normalizeAudio: z.boolean().optional(),
+    audioCrossfadeCurve: z.enum(['qsin', 'exp', 'tri', 'log', 'nofade']).default('qsin'),
     quality: z.enum(['draft_fast', 'shorts_tiktok', 'youtube_1080p', 'youtube_4k', 'high_bitrate', 'cinema_master']).default('shorts_tiktok'),
     outputFileName: z.string().optional(),
     outputPath: z.string().optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await editVideo(params as unknown as EditVideoInput));
@@ -931,6 +1026,7 @@ registerTool(
     audioPath: z.string().optional(),
     scenes: z.array(anyObj('{imagePath?,durationSec,text?,subtext?,backgroundColor?,textColor?,zoom?}')).optional(),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await createVideo(params as unknown as Parameters<typeof createVideo>[0]));
@@ -945,6 +1041,7 @@ registerTool(
   'inspect_video',
   'Inspect duration, resolution, codecs, fps, and size via FFprobe.',
   { filePath: z.string() },
+  READ_ONLY,
   async ({ filePath }) => {
     try {
       return okJson(await inspectVideo(filePath));
@@ -962,6 +1059,7 @@ registerTool(
     outputPath: z.string().optional(),
     timeoutSec: z.number().int().min(5).max(900).default(240),
   },
+  CREATE_LOCAL,
   async (params) => {
     try {
       return okJson(await runCustomFfmpeg(params));
@@ -983,6 +1081,7 @@ registerTool(
     includeWords: z.boolean().default(false),
     outputFileName: z.string().optional(),
   },
+  CREATE_LOCAL,
   async ({ includeWords, ...params }) => {
     try {
       const res = await transcribeAudioFile(params);
@@ -1000,7 +1099,7 @@ registerTool(
 
 registerTool(
   'upload_youtube_video',
-  'Upload video (+ optional thumbnailPath) to YouTube (browser session or OAuth API).',
+  'Upload video (+ optional thumbnailPath, auto-compressed if >2MB) to YouTube (browser session or OAuth API) with preflight checks & publish verification.',
   {
     accountId: z.string().optional(),
     filePath: z.string(),
@@ -1013,6 +1112,7 @@ registerTool(
     thumbnailPath: z.string().optional(),
     publishAt: z.string().optional(),
   },
+  PUBLISH_EXT,
   async (params) => {
     try {
       const target = resolveAccount('youtube', params.accountId);
@@ -1032,6 +1132,7 @@ registerTool(
   'query_tiktok_creator_info',
   'Query TikTok OAuth creator posting limits and privacy levels.',
   { accountId: z.string().optional() },
+  READ_NET,
   async ({ accountId }) => {
     try {
       return okJson(await queryTikTokCreatorInfo(accountId));
@@ -1043,7 +1144,7 @@ registerTool(
 
 registerTool(
   'upload_tiktok_video',
-  'Upload MP4 video (+ optional cover thumbnailPath) to TikTok (browser session or OAuth API).',
+  'Upload MP4/MOV/WebM video (+ optional cover thumbnailPath) to TikTok (browser session or OAuth API) with preflight checks & publish verification.',
   {
     accountId: z.string().optional(),
     filePath: z.string(),
@@ -1057,6 +1158,7 @@ registerTool(
     thumbnailPath: z.string().optional(),
     pollStatus: z.boolean().optional(),
   },
+  PUBLISH_EXT,
   async (params) => {
     try {
       const target = resolveAccount('tiktok', params.accountId);
@@ -1076,6 +1178,7 @@ registerTool(
   'check_tiktok_publish_status',
   'Check TikTok OAuth API upload publish status.',
   { accountId: z.string().optional(), publishId: z.string() },
+  READ_NET,
   async ({ accountId, publishId }) => {
     try {
       return okJson(await fetchTikTokPublishStatus(accountId, publishId));
@@ -1092,7 +1195,7 @@ async function main() {
     'info',
     'mcp',
     'server_connected',
-    `External AI agent connected to YouAndTik Studio MCP v4.0 (${registeredCount} tools${IS_SLIM_MODE ? ', slim mode' : ''}).`
+    `External AI agent connected to YouAndTik Studio MCP v4.1 (${registeredCount} tools${IS_SLIM_MODE ? ', slim mode' : ''}).`
   );
 }
 

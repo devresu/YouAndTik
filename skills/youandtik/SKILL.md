@@ -1,76 +1,61 @@
 ---
 name: youandtik
-description: Record screen/webcam/mic, analyze music beats, generate neural voiceovers with word timestamps, synthesize copyright-free SFX/music, craft reusable custom VFX/shaders/FFmpeg filters (FX Library), render 19 built-in VFX presets + WebGL GLSL shaders + custom HTML/Canvas alpha animations (with built-in YTVFX runtime & beat reactivity), edit/jump-cut/crop/grade/blur/spotlight/caption/split-screen videos with FFmpeg, export SRT/VTT/ASS & YouTube chapters, build 1280x720 or custom HTML thumbnails, inspect frames, and upload videos + thumbnails directly to YouTube and TikTok via the YouAndTik MCP server. Use whenever the user asks to record, edit, caption, score, animate, craft/create VFX or shaders, thumbnail, or post a YouTube or TikTok video.
+description: Record screen/webcam/mic, analyze music beats, generate neural voiceovers with word timestamps, synthesize copyright-free SFX/music/custom DSP, craft reusable custom VFX/shaders/transitions/FFmpeg filters (FX Library), create alpha stinger transitions, luma-matte wipes, and 2-clip WebGL2 GL-Transitions, render 19 built-in VFX presets + WebGL2 shaders + custom HTML/Canvas alpha animations (YTVFX v3.0) + Babylon.js/Blender 3D models, edit with 57 xfade + 12 cinema transitions, J/L-cut audio overlaps, Rec.709 48kHz mastering, jump-cuts, color grading, LUTs, captions & split-screen, build 1280x720 thumbnails, inspect frames, and reliably upload videos + thumbnails to YouTube and TikTok via the YouAndTik MCP server. Use whenever the user asks to record, edit, create transitions, caption, score, animate, craft VFX/shaders, thumbnail, or post a YouTube or TikTok video.
 ---
 
-# YouAndTik Studio Workflow
+# YouAndTik Studio Workflow (v4.1 — Modern 2026 Production Standards)
 
-Use the `youandtik` MCP server tools (40 tools) to handle real AAA video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and inspect the outputs before posting.
+Use the `youandtik` MCP server tools (41 tools full / 15 tools in `YOUANDTIK_MODE=slim`) to handle real AAA video production end to end. Never fabricate video paths, upload IDs, or URLs—always call the real tools and visually inspect outputs before posting.
 
-## Recommended End-to-End Pipeline
+## Modern Editing & Retention Best Practices (Apply Automatically)
+
+- **Hook in the first 1.5s:** open immediately on motion, high-contrast kinetic typography or a 3D hero reveal + punchy SFX (never start with dead air or static slides).
+- **Pattern interrupts every 2.5–4s:** alternate camera angles, B-roll cutaways (`search_media`), punch-in zooms, reaction overlays, or beat-synced VFX (`autoBeatSync`).
+- **Motivated transitions (never overuse one wipe):**
+  - Use **hard cuts + J-cuts (`jCutSec: 0.35`) / L-cuts (`lCutSec: 0.35`)** for fast dialogue and storytelling so audio leads cleanly across cuts.
+  - Use **cinema motion transitions** (`whip_left`, `whip_right`, `zoom_in_blur`, `flash_white_cut`, `glitch_cut`, `spin_cw`) with **`transitionSfx: "auto"`** on energy shifts and beat drops.
+  - Use **`create_transition`** for signature scene changes:
+    - **`mode="stinger"`**: 12 alpha-transparent overlay wipes (`neon_slash`, `liquid_ink`, `shutter_blades`, `glitch_tear`, `light_leak_burn`, `geometric_tiles`, `branded_wipe` with title/logo, `zoom_tunnel`, `smoke_billow`, `comic_halftone`, `glass_shatter`, `whip_streak`) + `custom_html`/`custom_shader` → pass returned `outputPath` as `transitionStingerPath` + `cutPoint` as `transitionCutPoint` in `edit_video`.
+    - **`mode="luma_matte"`**: 10 grayscale organic wipe mattes (`ink_bleed`, `brush_sweep`, `radial_burst`, `diagonal_stripes`, `liquid_wave`, `pixel_blocks`, `diamond_grid`, `film_burn_matte`, `glitch_blocks`, `iris_portal`) → pass returned `outputPath` as `transitionMattePath` in `edit_video` (full-range RGB `maskedmerge`, zero chroma ghosting).
+    - **`mode="shader_blend"`**: true 2-clip WebGL2 GL-Transitions (`whip_blur`, `zoom_through`, `liquid_morph`, `rgb_glitch_warp`, `swirl_vortex`, `flash_bloom`, `cube_3d`, `ripple_wave`, `film_burn`, `radial_blur`, `cross_warp`, `dream_dissolve`, or custom GLSL `vec4 transition(vec2 uv)` sampling `u_from`/`u_to`)!
+  - Save reusable custom transitions in your FX Library with `craft_effect(kind="transition")`.
+- **Broadcast & Social Mastering:**
+  - `edit_video` automatically tags **Rec.709 color (`bt709`)**, **48 kHz stereo AAC**, **`+faststart`**, smooth `qsin` S-curve audio crossfades, and **`-14 LUFS`** normalized ducked audio.
+  - **9:16 Safe Zones (TikTok / YouTube Shorts):** keep captions and key graphics clear of the bottom 20% (caption/handle area) and right 15% (like/comment/share buttons). `hormozi_pop` / `neon_glow` default to safe `lower_third` margins.
+
+## End-to-End Pipeline
 
 1. **Inspect tools & accounts first**
    - Call `check_video_tools` to confirm FFmpeg, FFprobe, and output directories.
-   - Call `list_connected_accounts` before attempting any upload. If none are connected, ask the user to open the YouAndTik desktop app → **Management**, click **YouTube** or **TikTok**, and sign in with their browser account (no API keys required).
+   - Call `list_connected_accounts` before attempting any upload. If none are connected (or `aiPostingEnabled` is false), ask the user to open the YouAndTik desktop app → **Management**, click **YouTube** or **TikTok**, sign in with their browser account, and verify **AI posting** is enabled.
 
 2. **Acquire source footage**
-   - **User provides a long recording / VOD (hours of footage!):** call `scan_long_footage` first! It scans hours of audio + keyframe scene cuts in seconds/minutes, ranks top reactions/action bursts, generates ONE stamped contact sheet PNG so you can visually inspect highlights without reading thousands of frames, and optionally exports lossless `-c copy` sub-clips!
-   - **Short recording:** call `inspect_video`, `analyze_audio` (LUFS loudness, true peak, clipping, silence %, recommendations), and `detect_silence`.
-   - **Record live:** call `list_capture_devices` (returns webcams, mics, virtual audio cables, and desktop resolution), then `record_media` (`screen`, `screen_with_audio`, `screen_webcam_pip`, `camera`, or `audio_only`). Pass `durationSec` to auto-stop, or use `action="start"` then `action="stop"`.
+   - **Long VOD / gameplay recording:** call `scan_long_footage` first — scans hours of audio + scene cuts quickly, generates ONE stamped contact sheet PNG, and optionally exports lossless clips.
+   - **Short recording:** call `inspect_video`, `analyze_audio`, and `detect_silence`.
+   - **Record live:** call `list_capture_devices`, then `record_media` (`screen`, `screen_with_audio`, `screen_webcam_pip`, `camera`, or `audio_only`).
 
-3. **Create audio & timed narration**
-   - **Voiceover:** call `generate_voiceover` (auto-selects ElevenLabs / OpenAI `gpt-4o-mini-tts` if keys are in `.env`, else upgraded native `en-US-BrianNeural` + natural sentence breath pauses + FFmpeg `studio_broadcast` vocal mastering EQ/de-ess/compressor!). Keep returned `audioPath` and `transcriptPath` (`.words.json`).
-   - **Speech-to-Text for Existing Recordings:** call `transcribe_audio` (uses local `faster-whisper`, local `whisper`, or `OPENAI_API_KEY`) to extract exact `.words.json` + `.srt` timestamps from any uploaded video/audio for synced captions!
-   - **Huge SFX Library, Music & Custom DSP Synth:** call `generate_audio` (`45` offline SFX + `7` music beds, OR pass `customDsp` JS stereo sample generator to synthesize ANY custom sound effect or musical synth at 44.1 kHz WAV!), OR call `search_sfx` across local `sfx_library`, Freesound, and free Openverse Audio!
-   - **Images, Photos, GIFs, Memes, Stickers, B-Roll & Emojis:** call `search_media` (`kind: "any" | "image" | "photo" | "gif" | "sticker" | "meme" | "video" | "emoji"`). Searches local `reactions/` & `broll/` folders, Pexels/Pixabay (photos + MP4 B-roll with keys), Giphy (GIFs/stickers with key), **Imgflip** (free HD meme templates), **Openverse Images** (free, 800M+ CC photos/graphics/GIFs), **Wikimedia Commons** (free photos/logos/GIFs), and transparent **Twemoji** PNGs (placed last on `kind="any"` so real images come first). Pass `download=true` (and `removeBackground=true` for static PNG sticker cutouts), then overlay them in `edit_video` using `motion: "pop_in" | "bounce" | "shake_funny"`! Use `save_reaction_asset` to save custom user assets permanently.
-   - Use `mix_audio_tracks` when you need standalone audio stems with sidechain ducking and `-14 LUFS` normalization.
+3. **Create audio, narration & media assets**
+   - **Voiceover:** call `generate_voiceover` (ElevenLabs / OpenAI / native `en-US-BrianNeural` + `studio_broadcast` mastering). Keep returned `audioPath` and `transcriptPath` (`.words.json`).
+   - **Speech-to-Text for existing videos:** call `transcribe_audio` (`faster-whisper` / `whisper` / `OPENAI_API_KEY`) for exact `.words.json` + `.srt`.
+   - **SFX, Music & Custom DSP:** call `generate_audio` (45 SFX presets, 7 music beds, or unlimited `customDsp` JS stereo synthesizer) or `search_sfx`.
+   - **Images, GIFs, Memes, Stickers & B-Roll:** call `search_media` (`kind: "any" | "image" | "photo" | "gif" | "sticker" | "meme" | "video" | "emoji"`), with `download: true` and optional `removeBackground: true`.
 
-4. **Craft reusable custom effects OR render VFX, shaders & beat-reactive motion graphics**
-   - **Reusable Custom FX Library (build your own tools/effects!):**
-     - Call `craft_effect` to author, test-render (`validateRender: true` by default), and save a reusable custom effect to `%APPDATA%\YouAndTik\effects\<id>.json`:
-       - `kind="canvas_vfx"`: HTML/Canvas/SVG with `window.YTVFX` v3.0 auto-injected, `window.__PARAMS`, and built-in `{{width}}`/`{{height}}`/`{{durationSec}}`/`{{fps}}` placeholders.
-       - `kind="glsl_shader"`: WebGL2/GLSL fragment shader (GLSL 100 or `#version 300 es`, optional `uniform sampler2D u_prevFrame;` for ping-pong fluid/trail feedback!).
-       - `kind="babylon_3d"`: custom Babylon.js 3D JS script (`customJs`).
-       - `kind="ffmpeg_filter"`: linear FFmpeg `-vf` filter chain.
-     - Call `list_custom_effects` to browse saved effects before authoring duplicates.
-     - Call `render_custom_effect` to render any saved effect with overridden `params`, optional `audioPath` beat reactivity, `motionBlurSamples`, or (for `ffmpeg_filter`) `inputVideoPath`.
-     - Call `delete_custom_effect` to remove an effect and its preview image.
-   - **Real Offline 3D PBR Models (`create_3d_model` & `render_with_blender`):**
-     - **Babylon.js 9.40 (default, 100% offline):** studio-grade PBR with ACES tone mapping, procedural softbox IBL, FXAA, and bloom. Supports multi-part presets (`water_bottle` with `showInternalCore: true` cutaway glowing filter, `soda_can`, `smartphone`, `mug`, `trophy`, `planet_ringed`, `gem_crystal`), custom multi-part `parts`, `.glb`/`.gltf`/`.obj` import, and raw `customJs` receiving `{ BABYLON, scene, root, makeMaterial, makeLabelTexture, params, accentColor }`.
-     - **Optional Blender Headless (`engine="blender"` or `render_with_blender`):** runs locally installed Blender (`EEVEE` or `CYCLES`, Principled BSDF PBR + Voronoi/Noise/Checker procedural bump nodes, 3-point softbox AREA lights, AgX color management). Supports `water_bottle`, `gem_crystal`, `soda_can`, importing `.blend`/`.glb`/`.gltf`/`.obj`/`.fbx`, or custom `blenderScript` (`bpy`).
-     - **26 PBR materials**, **18 stackable 1024×1024 procedural texture effects (`textureEffects`)**, wrapped labels (`label`), 9 studio lighting rigs, 7 animations (`turntable_360`, `hero_float`, `pendulum`, `reveal_zoom`, `pulse_glow`, `explode_parts`, `static_still`), `png_alpha`/`webm_alpha`/`mov_alpha`/`mp4`, 4-angle QA contact sheet, and `exportGlb: true`.
-   - Call `analyze_audio_beats` on music/voice tracks to get exact BPM, `beatTimesSec`, and `strongDropsSec`.
-   - Call `create_vfx_animation` to render deterministic one-off alpha-transparent `.webm` (`webm_alpha`) or `.mov` (`mov_alpha`) overlays (automatically produces a 4-frame `previewSheetPath` so you can visually inspect your VFX!):
-     - **19 built-in presets:** `subscribe_callout`, `lower_third`, `title_card`, `countdown`, `particles_burst`, `embers_float`, `speed_lines`, `shockwave_ring`, `glitch_bars`, `lightning_strike`, `lens_flare_sweep`, `audio_reactor`, `kinetic_hook`, `callout_arrow`, `chapter_card`, `animated_chart`, `confetti_cannon`, `matrix_rain`, `like_comment_share`.
-     - **WebGL GLSL Shaders (`preset="custom_shader"`):** use `shaderTemplate` (`plasma`, `aurora_sweep`, `portal_ring`, `neon_grid`) or pass your own `fragmentShader` using uniforms `u_resolution`, `u_time`, `u_progress`, `u_frame`, `u_accent`, `u_rms`, `u_bass`, `u_mid`, `u_high`, `u_beat`.
-     - **Custom HTML/Canvas (`preset="custom_html"`):** `window.YTVFX` v2.2 is auto-injected with easings (`YTVFX.ease.*`, `spring`), keyframes (`YTVFX.kf`), `rng`, `noise2D`, `fbm`, `project3D`, `drawSpherePoints3D`, `drawOrbitalRings3D`, `drawCube3D`, `godRays`, `energyField`, `hudReticle`, `morphBlob`, `animatedCounter`, `glitchSlice`, `chromaticSplit`, `lightningBolt`, `lensFlare`, `glowText`, `kineticText`, and `createEmitter`! Pass `motionBlurSamples: 2..4` for silky After-Effects-style sub-frame motion blur. Expose:
-       ```js
-       window.__setTime = (tSec, frame, totalFrames, audio) => {
-         // audio = { rms, bass, mid, high, isBeat } when audioPath is passed
-       };
-       ```
-       Do not rely on `requestAnimationFrame`, `setTimeout`, or external network URLs—keep everything deterministic inside `window.__setTime`.
+4. **Create transitions, custom VFX, shaders & 3D hero assets**
+   - **Transitions:** call `create_transition` (`stinger`, `luma_matte`, or 2-clip `shader_blend`) — auto-generates matched transition SFX (`includeSfx: true`) and a 4-frame `previewSheetPath`.
+   - **Reusable FX Library:** call `craft_effect` (`canvas_vfx`, `glsl_shader`, `babylon_3d`, `ffmpeg_filter`, or `transition`), browse with `list_custom_effects`, and render with `render_custom_effect`.
+   - **One-off VFX & Shaders:** call `create_vfx_animation` (19 presets, WebGL2 `custom_shader` with 8 templates + `u_prevFrame` ping-pong feedback, or `custom_html` with `window.YTVFX` v3.0 & audio reactivity).
+   - **Offline 3D Models:** call `create_3d_model` (Babylon.js 9.40 piped or Blender via `engine="blender"`) or `render_with_blender` (EEVEE / Cycles GPU).
 
-5. **Edit, composite, mask, beat-sync, split-screen & caption**
-   - Call `create_split_screen` for `side_by_side`, `top_bottom`, `triple_stack`, or `grid_2x2` multi-video layouts with labels and dividers.
-   - **Unlimited Raw FFmpeg Escape Hatch (`run_ffmpeg`):** whenever you want a custom FFmpeg filtergraph, 3D LUT, optical flow, or complex multi-stream composite beyond `edit_video`'s parameters, call `run_ffmpeg` with a safe `args` array!
-   - Call `edit_video` to assemble clips non-destructively (GPU H.264 auto-accelerated + parallel 4-worker clip normalization, `lutPath` `.cube` LUTs, `customVideoFilter`/`customAudioFilter`, keyframed overlay `keyframes` + `rotationDeg`, `opticalFlowFps`, `freezeAtSec`/`freezeDurationSec`, `cinema_master` quality, up to `120fps`):
-     - Auto jump-cut dead air with `removeSilence: true` (or `{ thresholdDb, minSilenceSec, paddingSec }`).
-     - Reframe landscape recordings to vertical `9:16` using `fitMode: "blur_background"` (or `crop_center` / `fit_pad`).
-     - Join clips with `transitionOut` (`fade`, `fadeblack`, `fadewhite`, `slideleft`, `slideright`, `wipeleft`, `wiperight`, `circleopen`, `pixelize`, `zoomin`, `dissolve`, `hblur`, etc.).
-     - Apply `colorGrade` (`auto_enhance`, `cinematic_teal_orange`, `moody_dark`, `crisp_bright`, `vintage_film`, `warm_golden`, `cyberpunk_neon`, `noir_bw`, `duotone_bw_red`, `sunset_glow`, `arctic_cool`, `pastel_soft`, `high_contrast_punch`) plus manual sliders, `vignette`, `filmGrain`, and `anamorphicBars`.
-     - Protect secrets/faces with `privacyBlurs: [{ x, y, width, height, startSec, endSec, sigma }]` or guide attention with `spotlights`.
-     - Pulse automatically on music beats with `autoBeatSync: { audioPath, effect: "zoom_punch" | "flash_white" | "camera_shake" | "rgb_glitch", strongDropsOnly }`.
-     - Composite alpha VFX overlays, looped static PNG logos (with `motion: "slide_in_left" | "slide_in_right" | "slide_in_bottom" | "float_bob"`), or webcam PiP (supports `chromaKey` green screen and `blendMode`).
-     - Burn synced animated `.ass` captions (`hormozi_pop`, `karaoke_fill`, `neon_glow`, `clean_minimal`, `typewriter`, `comic_slam`, `cinema_sub`), add `progressBar` / `waveform`, and mix `voiceoverPath`, ducked `musicPath`, and `sfxEvents` normalized to `-14 LUFS`.
-   - Use `export_subtitles` (`.srt`/`.vtt`/`.ass`) and `generate_chapters` for YouTube SEO descriptions.
-   - Check the returned `warnings` array (for example, if narration is longer than the video timeline).
+5. **Assemble & master in `edit_video`**
+   - Combine clips with `removeSilence: true`, `fitMode: "blur_background"` (for landscape→vertical reframing), per-clip `transitionOut` (any of 57 native `xfade` + 12 cinema cuts + `custom_xfade`), `transitionStingerPath`, `transitionMattePath`, `transitionSfx: "auto"`, and `jCutSec` / `lCutSec` audio overlaps.
+   - Add `colorGrade` or `.cube` `lutPath`, `autoBeatSync`, keyframed `overlays`, `privacyBlurs`/`spotlights`, burned animated `.ass` `captions`, `progressBar`/`waveform`, `voiceoverPath`, ducked `musicPath`, and `sfxEvents`.
+   - Use `run_ffmpeg` whenever you need a custom raw FFmpeg filtergraph beyond `edit_video`.
 
 6. **Visual QA & thumbnail**
-   - Call `extract_frames` (`createContactSheet: true`) and inspect the output frames before posting to verify framing, caption readability, safe zones, and transitions.
-   - Call `create_thumbnail` (`left_bold`, `center_impact`, `split_contrast`, or `custom_html` with `{{bgDataUrl}}`) to render a crisp `1280x720` YouTube thumbnail / TikTok cover PNG.
+   - Call `extract_frames` (`createContactSheet: true`) and inspect the frames before posting to verify framing, transitions, caption readability, and safe zones.
+   - Call `create_thumbnail` (`left_bold`, `center_impact`, `split_contrast`, or `custom_html`) for a crisp `1280x720` cover PNG.
 
-7. **Publish responsibly**
-   - Always confirm the target platform, account, title/caption, and visibility (`private` / `unlisted` / `public` on YouTube; `inbox_draft` vs `direct_post` on TikTok) with the user unless they explicitly asked you to post directly.
-   - Call `upload_youtube_video` (pass `thumbnailPath` — uploaded in **both** browser session mode via YouTube Studio and OAuth API mode!) or `upload_tiktok_video` (pass `thumbnailPath` to upload a custom cover image via TikTok Studio "Edit cover" in browser session mode).
-   - Default to `private` on YouTube and `inbox_draft` on TikTok when the user hasn't specified otherwise.
+7. **Publish reliably**
+   - Confirm target platform, account, title/caption, and visibility (`private` / `unlisted` / `public` on YouTube; `inbox_draft` vs `direct_post` on TikTok) unless the user asked to publish directly.
+   - Call `upload_youtube_video` or `upload_tiktok_video` (both run automatic media preflight, thumbnail >2 MB auto-compression, graceful CDP browser shutdown so sessions stay logged in, confirmation verification, and save a diagnostic screenshot to `Videos/YouAndTik/frames/upload-debug-*.png` if a CAPTCHA, 2FA prompt, or session expiry blocks upload).
+   - Default to `private` on YouTube and `inbox_draft` on TikTok when unspecified.

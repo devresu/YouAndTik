@@ -112,7 +112,7 @@ export async function resolvePython(): Promise<string | null> {
 }
 
 export function getStudioSubdir(
-  subdir: 'audio' | 'vfx' | 'recordings' | 'edits' | 'thumbnails' | 'frames' | 'models' | 'reactions' | 'broll' | 'sfx_library'
+  subdir: 'audio' | 'vfx' | 'transitions' | 'recordings' | 'edits' | 'thumbnails' | 'frames' | 'models' | 'reactions' | 'broll' | 'sfx_library'
 ): string {
   const base = getSettings().outputDirectory;
   const dir = path.join(base, subdir);
@@ -209,6 +209,16 @@ export async function detectHardwareEncoder(force = false): Promise<HwVideoEncod
   }
   cachedHwEncoder = 'libx264';
   return cachedHwEncoder;
+}
+
+export function buildRec709ColorArgs(): string[] {
+  return [
+    '-pix_fmt', 'yuv420p',
+    '-colorspace', 'bt709',
+    '-color_primaries', 'bt709',
+    '-color_trc', 'bt709',
+    '-color_range', 'tv',
+  ];
 }
 
 export function buildH264EncodeArgs(

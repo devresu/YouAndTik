@@ -3,8 +3,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { chromium, type Browser, type Frame, type Locator, type Page } from 'playwright-core';
 import { getDataDir } from './config.js';
+import { getStudioSubdir } from './media-bin.js';
 import {
   getAccountById,
   getSettings,
@@ -14,6 +15,7 @@ import {
   upsertBrowserAccount,
 } from './store.js';
 import type { Platform, PublicAccount } from './types.js';
+import { preflightUploadMedia, prepareUploadThumbnail, sanitizeYouTubeTags } from './upload-preflight.js';
 
 export interface BrowserBinaryInfo {
   name: string;
@@ -192,11 +194,43 @@ function getFreePort(): Promise<number> {
   });
 }
 
-async function waitForCdp(port: number, timeoutMs = 15_000): Promise<void> {
+function prepareProfileDir(profileDir: string): void {
+  fs.mkdirSync(profileDir, { recursive: true });
+  // Remove stale crash/lock markers so Chromium never hangs or shows "Restore pages?" bubbles
+  for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    const p = path.join(profileDir, name);
+    try {
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {
+      // ignore if held by an active OS handle
+    }
+  }
+  const prefsPath = path.join(profileDir, 'Default', 'Preferences');
+  if (fs.existsSync(prefsPath)) {
+    try {
+      const raw = fs.readFileSync(prefsPath, 'utf8');
+      if (raw.includes('"Crashed"') || raw.includes('"exited_cleanly":false')) {
+        const cleaned = raw
+          .replace(/"exit_type"\s*:\s*"Crashed"/g, '"exit_type":"Normal"')
+          .replace(/"exited_cleanly"\s*:\s*false/g, '"exited_cleanly":true');
+        fs.writeFileSync(prefsPath, cleaned, 'utf8');
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+}
+
+async function waitForCdp(port: number, proc: ChildProcess, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(
+        `Browser exited immediately (code ${proc.exitCode}) before debugging connected. Close any open YouAndTik sign-in/upload browser window using this account and retry.`
+      );
+    }
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/version`);
+      const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
       if (res.ok) return;
     } catch {
       // retry
@@ -221,10 +255,10 @@ async function launchProfileBrowser(
   const binary = detectChromiumBrowser();
   if (!binary) {
     throw new Error(
-      'No compatible Chromium browser (Google Chrome, Microsoft Edge, or Brave) was found on this computer.'
+      'No compatible Chromium browser (Google Chrome, Microsoft Edge, Brave, or Helium) was found on this computer.'
     );
   }
-  fs.mkdirSync(profileDir, { recursive: true });
+  prepareProfileDir(profileDir);
   const port = await getFreePort();
 
   const args = [
@@ -232,8 +266,10 @@ async function launchProfileBrowser(
     `--remote-debugging-port=${port}`,
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-session-crashed-bubble',
+    '--disable-infobars',
     '--new-window',
-    `--window-size=${options?.windowSize ?? '1180,820'}`,
+    `--window-size=${options?.windowSize ?? '1280,860'}`,
     startUrl,
   ];
 
@@ -242,18 +278,41 @@ async function launchProfileBrowser(
     windowsHide: false,
   });
 
-  await waitForCdp(port, 20_000);
+  await waitForCdp(port, proc, 20_000);
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
   const context = browser.contexts()[0] ?? (await browser.newContext());
   const existingPages = context.pages();
   const page = existingPages[0] ?? (await context.newPage());
 
   const close = async () => {
+    // CRITICAL: Ask Chromium to shut down GRACEFULLY via CDP Browser.close FIRST!
+    // Hard-killing via taskkill /F prevents Chrome from flushing Cookies/IndexedDB to disk
+    // (which broke saved login sessions and killed mid-flight YouTube/TikTok publish RPCs!).
+    try {
+      const cdp = await browser.newBrowserCDPSession();
+      await cdp.send('Browser.close').catch(() => {});
+    } catch {
+      // ignore if already disconnected
+    }
+
+    // Wait up to 4.5s for Chromium to flush its profile and exit cleanly
+    if (proc.exitCode === null) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 4500);
+        proc.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+
     try {
       await browser.close();
     } catch {
       // ignore
     }
+
+    // Only force-terminate as a last resort if Chromium hung after Browser.close
     try {
       if (proc.pid && !proc.killed && proc.exitCode === null) {
         if (process.platform === 'win32') {
@@ -348,13 +407,31 @@ async function extractYouTubeIdentity(page: Page): Promise<{
   avatarUrl?: string;
   profileUrl?: string;
 }> {
-  const url = page.url();
-  const cookies = await page.context().cookies(['https://www.youtube.com', 'https://studio.youtube.com', 'https://accounts.google.com']);
-  const hasAuthCookie = cookies.some((c) => c.name === 'SID' || c.name === 'SAPISID' || c.name === '__Secure-3PAPISID');
-  const onStudio = url.startsWith('https://studio.youtube.com');
+  let url = page.url();
+  const cookies = await page
+    .context()
+    .cookies(['https://www.youtube.com', 'https://studio.youtube.com', 'https://accounts.google.com']);
+  const hasAuthCookie = cookies.some(
+    (c) => c.name === 'SID' || c.name === 'SAPISID' || c.name === '__Secure-3PAPISID' || c.name === '__Secure-1PAPISID'
+  );
   const onLogin = url.includes('accounts.google.com') || url.includes('/ServiceLogin');
+  const onSwitcher = url.includes('channel_switcher') || url.includes('SelectSession');
 
-  if (!hasAuthCookie || onLogin || !onStudio) {
+  if (!hasAuthCookie || onLogin || onSwitcher) {
+    return { signedIn: false };
+  }
+
+  // Some Google accounts redirect to www.youtube.com first after sign-in — guide straight to Studio
+  if (!url.startsWith('https://studio.youtube.com') && url.includes('youtube.com')) {
+    try {
+      await page.goto('https://studio.youtube.com', { waitUntil: 'domcontentloaded', timeout: 15_000 });
+      url = page.url();
+    } catch {
+      return { signedIn: false };
+    }
+  }
+
+  if (!url.startsWith('https://studio.youtube.com')) {
     return { signedIn: false };
   }
 
@@ -407,8 +484,10 @@ async function extractTikTokIdentity(page: Page): Promise<{
   profileUrl?: string;
 }> {
   const url = page.url();
-  const cookies = await page.context().cookies(['https://www.tiktok.com']);
-  const hasSession = cookies.some((c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt');
+  const cookies = await page.context().cookies(['https://www.tiktok.com', 'https://tiktok.com']);
+  const hasSession = cookies.some(
+    (c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt' || c.name === 'uid_tt'
+  );
   const onLogin = url.includes('/login');
 
   if (!hasSession || onLogin) {
@@ -430,10 +509,27 @@ async function extractTikTokIdentity(page: Page): Promise<{
       const nameEl =
         document.querySelector('[data-e2e="user-title"]')?.textContent?.trim() ||
         document.querySelector('[data-e2e="nav-profile"]')?.textContent?.trim();
+
+      let jsonHandle: string | undefined;
+      let jsonName: string | undefined;
+      let jsonAvatar: string | undefined;
+      try {
+        const rehyd = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent;
+        if (rehyd) {
+          const mU = rehyd.match(/"uniqueId"\s*:\s*"([^"]+)"/);
+          const mN = rehyd.match(/"nickName"\s*:\s*"([^"]+)"/);
+          const mA = rehyd.match(/"avatarThumb"\s*:\s*"([^"]+)"/);
+          if (mU) jsonHandle = mU[1];
+          if (mN) jsonName = mN[1];
+          if (mA) jsonAvatar = mA[1].replace(/\\u002F/g, '/');
+        }
+      } catch {
+        // ignore
+      }
       return {
-        handle: handleMatch?.[1],
-        img,
-        nameEl,
+        handle: handleMatch?.[1] || jsonHandle,
+        img: img || jsonAvatar,
+        nameEl: nameEl || jsonName,
       };
     });
     if (info.handle) uniqueId = info.handle;
@@ -718,6 +814,152 @@ export async function verifyBrowserAccount(accountId: string): Promise<PublicAcc
   }
 }
 
+type TargetSurface = Page | Frame;
+
+async function captureUploadDiagnostic(
+  page: Page,
+  platform: Platform,
+  stage: string
+): Promise<{ screenshotPath?: string; pageUrl: string; detectedBlocker?: string }> {
+  const pageUrl = page.url();
+  let screenshotPath: string | undefined;
+  try {
+    const dir = getStudioSubdir('frames');
+    screenshotPath = path.join(dir, `upload-debug-${platform}-${stage}-${Date.now()}.png`);
+    await page.screenshot({ path: screenshotPath, fullPage: false }).catch(() => {
+      screenshotPath = undefined;
+    });
+  } catch {
+    screenshotPath = undefined;
+  }
+
+  let detectedBlocker: string | undefined;
+  try {
+    const bodyText = (await page.evaluate(() => document.body?.innerText?.slice(0, 2500) || '')).toLowerCase();
+    if (pageUrl.includes('accounts.google.com') || pageUrl.includes('/ServiceLogin') || pageUrl.includes('/login')) {
+      detectedBlocker = 'Session expired or requires sign-in again. Open YouAndTik Management -> click "Sign in again".';
+    } else if (/verify it.?s you|2-step verification|confirm it.?s you|unusual activity/i.test(bodyText)) {
+      detectedBlocker = 'Google requested extra identity/2FA verification. Open YouAndTik Management -> click "Sign in again" and complete verification.';
+    } else if (/captcha|drag the slider|verify to continue|security check|puzzle/i.test(bodyText)) {
+      detectedBlocker = `${platform === 'tiktok' ? 'TikTok' : 'YouTube'} displayed a human verification / CAPTCHA check. Sign in interactively via Management -> "Sign in again" and retry.`;
+    } else if (/daily upload limit|reached the maximum number of uploads|too many uploads/i.test(bodyText)) {
+      detectedBlocker = 'Daily upload limit reached on this account.';
+    } else if (/create a channel|no channel/i.test(bodyText) && platform === 'youtube') {
+      detectedBlocker = 'This Google account does not have a YouTube channel yet. Create a channel on YouTube first.';
+    }
+  } catch {
+    // ignore evaluation error
+  }
+
+  return { screenshotPath, pageUrl, detectedBlocker };
+}
+
+/**
+ * Properly checks BOTH native HTML `disabled` AND custom Web Component / Polymer / React
+ * disabled states (`disabled` attr on host/inner button, `aria-disabled="true"`, `data-loading="true"`).
+ */
+async function isCustomControlDisabled(locator: Locator): Promise<boolean> {
+  try {
+    return await locator.evaluate((el) => {
+      const h = el as HTMLElement;
+      if (h.hasAttribute('disabled')) return true;
+      if (h.getAttribute('aria-disabled') === 'true') return true;
+      if (h.getAttribute('data-loading') === 'true') return true;
+      if (/\bdisabled\b/i.test(h.className || '')) return true;
+      const innerBtn = h.querySelector('button') || h.shadowRoot?.querySelector('button');
+      if (innerBtn) {
+        if (innerBtn.disabled || innerBtn.hasAttribute('disabled')) return true;
+        if (innerBtn.getAttribute('aria-disabled') === 'true') return true;
+      }
+      return false;
+    });
+  } catch {
+    return true;
+  }
+}
+
+async function dismissStudioPopups(target: TargetSurface, platform: Platform): Promise<void> {
+  const selectors =
+    platform === 'youtube'
+      ? [
+          'ytcp-button#dismiss-button',
+          'ytcp-button:has-text("Got it")',
+          'ytcp-button:has-text("Dismiss")',
+          'button[aria-label="Got it"]',
+          'tp-yt-paper-dialog:has-text("Welcome to YouTube Studio") ytcp-button:has-text("Continue")',
+        ]
+      : [
+          'button:has-text("Accept all")',
+          'button:has-text("Allow all")',
+          'button:text-is("Got it")',
+          'button:text-is("Skip")',
+          'button:text-is("Not now")',
+          '[data-e2e="modal-close-inner-button"]',
+        ];
+
+  for (const sel of selectors) {
+    try {
+      const btn = target.locator(sel).first();
+      if (await btn.isVisible({ timeout: 450 }).catch(() => false)) {
+        await btn.click({ timeout: 2000 }).catch(() => {});
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    } catch {
+      // ignore non-critical popup dismissals
+    }
+  }
+}
+
+async function fillContentEditable(page: Page, locator: Locator, value: string): Promise<void> {
+  await locator.scrollIntoViewIfNeeded().catch(() => {});
+  await locator.click({ timeout: 8000 });
+  await new Promise((r) => setTimeout(r, 150));
+
+  // Select all ONLY inside the focused contenteditable element (never the whole document)
+  await locator.evaluate((el) => {
+    (el as HTMLElement).focus();
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  }).catch(() => {});
+  await page.keyboard.press('Backspace');
+  await new Promise((r) => setTimeout(r, 100));
+  await page.keyboard.insertText(value);
+  await new Promise((r) => setTimeout(r, 200));
+
+  // Verify text landed (handles Draft.js / Polymer quirks where selection didn't clear)
+  const current = ((await locator.innerText().catch(() => '')) || '').trim();
+  if (!current || (value.trim().length > 0 && !current.includes(value.trim().slice(0, Math.min(18, value.trim().length))))) {
+    await locator.click({ clickCount: 3 }).catch(() => {});
+    await page.keyboard.press('Control+A');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.type(value, { delay: 6 });
+  }
+}
+
+async function findTikTokUploadSurface(page: Page): Promise<{ surface: TargetSurface; fileInput: Locator }> {
+  const fileSel = 'input[type="file"][accept*="video"], input[type="file"]';
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const mainInput = page.locator(fileSel).first();
+    if ((await mainInput.count().catch(() => 0)) > 0) {
+      return { surface: page, fileInput: mainInput };
+    }
+    for (const frame of page.frames()) {
+      if (frame === page.mainFrame()) continue;
+      const frameInput = frame.locator(fileSel).first();
+      if ((await frameInput.count().catch(() => 0)) > 0) {
+        return { surface: frame, fileInput: frameInput };
+      }
+    }
+    await dismissStudioPopups(page, 'tiktok');
+    await new Promise((r) => setTimeout(r, 600));
+  }
+  throw new Error('Could not find TikTok Studio video upload input on page or iframe.');
+}
+
 export async function uploadYouTubeViaBrowser(input: {
   accountId?: string;
   filePath: string;
@@ -727,14 +969,18 @@ export async function uploadYouTubeViaBrowser(input: {
   thumbnailPath?: string;
   privacyStatus?: 'private' | 'unlisted' | 'public';
   madeForKids?: boolean;
+  publishAt?: string;
 }): Promise<{
   accountId: string;
   channelTitle: string;
   videoId?: string;
   url?: string;
+  studioUrl?: string;
   privacyStatus: string;
   thumbnailUploaded: boolean;
   thumbnailWarning?: string;
+  warnings?: string[];
+  verifiedConfirmed: boolean;
   method: 'browser_session';
 }> {
   const account = resolveAccount('youtube', input.accountId);
@@ -747,13 +993,23 @@ export async function uploadYouTubeViaBrowser(input: {
     throw new Error(`Saved browser session missing for "${account.displayName}". Sign in again in Management.`);
   }
 
-  const filePath = path.resolve(input.filePath);
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`Video file not found: ${filePath}`);
-  }
+  const preflight = await preflightUploadMedia(input.filePath, 'youtube');
+  const filePath = preflight.resolvedPath;
+  const warnings = [...preflight.warnings];
 
   const settings = getSettings();
-  const privacy = input.privacyStatus ?? settings.youtubeDefaultPrivacy;
+  let privacy = input.privacyStatus ?? settings.youtubeDefaultPrivacy;
+  if (input.publishAt && privacy !== 'private') {
+    warnings.push(
+      `Browser-session YouTube uploads default scheduled videos to "private" for safety unless scheduled via OAuth API; set visibility to private so you can confirm schedule time (${input.publishAt}) in Studio.`
+    );
+    privacy = 'private';
+  }
+
+  const directUploadUrl =
+    account.platformAccountId && /^UC[A-Za-z0-9_-]{10,}$/.test(account.platformAccountId)
+      ? `https://studio.youtube.com/channel/${account.platformAccountId}/videos/upload?d=ud`
+      : 'https://studio.youtube.com';
 
   logEvent('info', 'youtube', 'upload_start', `Opening YouTube Studio to upload "${input.title}" to ${account.displayName}...`, {
     accountId: account.id,
@@ -761,170 +1017,319 @@ export async function uploadYouTubeViaBrowser(input: {
     filePath,
   });
 
-  const launched = await launchProfileBrowser(account.profileDir, 'https://studio.youtube.com');
+  const launched = await launchProfileBrowser(account.profileDir, directUploadUrl);
+  let stage = 'open_studio';
+  let cleanupThumb = () => {};
   try {
     const page = launched.page;
-    await page.waitForLoadState('domcontentloaded', { timeout: 30_000 });
-    await new Promise((r) => setTimeout(r, 2500));
+    await page.waitForLoadState('domcontentloaded', { timeout: 30_000 }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 2800));
 
-    if (page.url().includes('accounts.google.com')) {
+    if (page.url().includes('accounts.google.com') || page.url().includes('/ServiceLogin')) {
       throw new Error(
         `Your Google session for "${account.displayName}" needs sign-in again. Click "Sign in again" in YouAndTik Management.`
       );
     }
 
-    // Open Create -> Upload videos if file input isn't visible yet
-    const uploadIcon = page.locator('#upload-icon, ytcp-button#create-icon, button[aria-label="Create"]').first();
-    await uploadIcon.waitFor({ state: 'visible', timeout: 25_000 });
-    await uploadIcon.click();
+    await dismissStudioPopups(page, 'youtube');
 
-    const uploadMenuItem = page.locator('tp-yt-paper-item:has-text("Upload videos"), #text-item-0').first();
-    if (await uploadMenuItem.isVisible({ timeout: 4000 }).catch(() => false)) {
-      await uploadMenuItem.click();
-    }
+    // 1. Check if ?d=ud already opened the Upload dialog; otherwise click Create -> Upload videos
+    stage = 'open_upload_dialog';
+    const videoFileInput = page.locator('ytcp-uploads-file-picker input[type="file"], input[type="file"][name="Filedata"], input[type="file"]').first();
+    let pickerReady = (await videoFileInput.count().catch(() => 0)) > 0;
 
-    // Attach video file
-    const fileInput = page.locator('input[type="file"]').first();
-    await fileInput.waitFor({ state: 'attached', timeout: 15_000 });
-    await fileInput.setInputFiles(filePath);
-    logEvent('info', 'youtube', 'upload_file_selected', `Attached ${path.basename(filePath)} in YouTube Studio.`);
+    if (!pickerReady) {
+      const triggerSelectors = [
+        '#upload-icon',
+        'ytcp-icon-button#upload-icon',
+        'ytcp-button#create-icon',
+        '#create-icon',
+        'button[aria-label="Create" i]',
+        'button[aria-label*="Upload video" i]',
+      ];
+      let clickedTrigger = false;
+      for (const sel of triggerSelectors) {
+        const loc = page.locator(sel).first();
+        if (await loc.isVisible({ timeout: 2500 }).catch(() => false)) {
+          await loc.click();
+          clickedTrigger = true;
+          break;
+        }
+      }
+      if (!clickedTrigger) {
+        throw new Error('Could not find YouTube Studio Create / Upload button.');
+      }
 
-    // Wait for metadata dialog title box
-    const titleBox = page.locator('#title-textarea #textbox, div#textbox[aria-label*="title" i]').first();
-    await titleBox.waitFor({ state: 'visible', timeout: 35_000 });
-    await titleBox.click();
-    await page.keyboard.press('Control+A');
-    await page.keyboard.press('Backspace');
-    await page.keyboard.insertText(input.title.slice(0, 100));
-
-    if (input.description) {
-      const descBox = page.locator('#description-textarea #textbox, div#textbox[aria-label*="Tell viewers" i]').first();
-      if (await descBox.isVisible({ timeout: 5000 }).catch(() => false)) {
-        await descBox.click();
-        await page.keyboard.insertText(input.description.slice(0, 5000));
+      await new Promise((r) => setTimeout(r, 500));
+      pickerReady = (await videoFileInput.count().catch(() => 0)) > 0;
+      if (!pickerReady) {
+        const menuItem = page
+          .locator(
+            'tp-yt-paper-item:has-text("Upload videos"), tp-yt-paper-item:has-text("Upload video"), [test-id="upload-beta"], #text-item-0'
+          )
+          .first();
+        if (await menuItem.isVisible({ timeout: 5000 }).catch(() => false)) {
+          await menuItem.click();
+        }
       }
     }
 
-    // Optional custom thumbnail upload right inside YouTube Studio
+    stage = 'attach_file';
+    await videoFileInput.waitFor({ state: 'attached', timeout: 20_000 });
+    await videoFileInput.setInputFiles(filePath);
+    logEvent('info', 'youtube', 'upload_file_selected', `Attached ${path.basename(filePath)} in YouTube Studio.`);
+
+    // 2. Wait for Details metadata dialog & fill Title + Description
+    stage = 'fill_details';
+    const titleBox = page
+      .locator('#title-textarea #textbox, ytcp-video-title #textbox, div#textbox[aria-label*="title" i]')
+      .first();
+    await titleBox.waitFor({ state: 'visible', timeout: 45_000 });
+    await fillContentEditable(page, titleBox, input.title.trim().slice(0, 100));
+
+    if (input.description) {
+      const descBox = page
+        .locator('#description-textarea #textbox, ytcp-video-description #textbox, div#textbox[aria-label*="Tell viewers" i], div#textbox[aria-label*="description" i]')
+        .first();
+      if (await descBox.isVisible({ timeout: 5000 }).catch(() => false)) {
+        await fillContentEditable(page, descBox, input.description.slice(0, 5000));
+      }
+    }
+
+    // 3. Optional custom thumbnail (auto-compressed if >1.95 MB)
     let thumbnailUploaded = false;
     let thumbnailWarning: string | undefined;
     if (input.thumbnailPath) {
-      const thumbPath = path.resolve(input.thumbnailPath);
-      if (!fs.existsSync(thumbPath)) {
-        thumbnailWarning = `Thumbnail file not found: ${thumbPath}`;
-      } else if (!/\.(png|jpe?g|webp)$/i.test(thumbPath)) {
-        thumbnailWarning = 'Thumbnail must be a .png, .jpg, .jpeg, or .webp image.';
-      } else {
-        try {
-          const thumbInput = page
-            .locator('ytcp-thumbnail-uploader input[type="file"], #file-loader, input[type="file"][accept*="image"]')
-            .first();
-          await thumbInput.waitFor({ state: 'attached', timeout: 8000 });
-          await thumbInput.setInputFiles(thumbPath);
-          await new Promise((r) => setTimeout(r, 1500));
-          // Verify whether YouTube Studio showed a verification/error banner
-          const verifyPrompt = await page
-            .locator('ytcp-dialog:has-text("Verify"), div:has-text("gain access to use custom thumbnails")')
-            .first()
-            .isVisible({ timeout: 1000 })
-            .catch(() => false);
-          if (verifyPrompt) {
-            thumbnailWarning =
-              'YouTube requires phone verification on this channel to attach custom thumbnails.';
-            logEvent('warn', 'youtube', 'thumbnail_verify_needed', thumbnailWarning, { accountId: account.id });
-          } else {
-            thumbnailUploaded = true;
-            logEvent('info', 'youtube', 'thumbnail_attached', `Attached thumbnail ${path.basename(thumbPath)} in YouTube Studio.`);
+      try {
+        const prepared = await prepareUploadThumbnail(input.thumbnailPath);
+        cleanupThumb = prepared.cleanup;
+        const thumbInput = page
+          .locator('ytcp-thumbnail-uploader input[type="file"], ytcp-still-cell input[type="file"], #file-loader, input[type="file"][accept*="image"]')
+          .first();
+        await thumbInput.waitFor({ state: 'attached', timeout: 10_000 });
+        await thumbInput.setInputFiles(prepared.path);
+        await new Promise((r) => setTimeout(r, 1500));
+        const verifyPrompt = await page
+          .locator('ytcp-dialog:has-text("Verify"), div:has-text("gain access to use custom thumbnails")')
+          .first()
+          .isVisible({ timeout: 1000 })
+          .catch(() => false);
+        if (verifyPrompt) {
+          thumbnailWarning = 'YouTube requires phone verification on this channel to attach custom thumbnails.';
+          logEvent('warn', 'youtube', 'thumbnail_verify_needed', thumbnailWarning, { accountId: account.id });
+          // Dismiss verification modal so it doesn't block Next
+          const closeVerify = page.locator('ytcp-dialog:has-text("Verify") #close-button, ytcp-dialog:has-text("Verify") ytcp-button:has-text("Cancel")').first();
+          if (await closeVerify.isVisible({ timeout: 1500 }).catch(() => false)) {
+            await closeVerify.click().catch(() => {});
           }
-        } catch (err) {
-          thumbnailWarning = `Could not attach thumbnail automatically in YouTube Studio: ${err instanceof Error ? err.message : String(err)}`;
-          logEvent('warn', 'youtube', 'thumbnail_failed', thumbnailWarning, { accountId: account.id });
+        } else {
+          thumbnailUploaded = true;
+          logEvent('info', 'youtube', 'thumbnail_attached', `Attached thumbnail ${path.basename(input.thumbnailPath)} in YouTube Studio.`);
         }
+      } catch (err) {
+        thumbnailWarning = `Could not attach thumbnail automatically in YouTube Studio: ${err instanceof Error ? err.message : String(err)}`;
+        logEvent('warn', 'youtube', 'thumbnail_failed', thumbnailWarning, { accountId: account.id });
       }
     }
 
-    // Audience (Made for kids)
-    const kidsName = input.madeForKids
-      ? 'VIDEO_MADE_FOR_KIDS_MFK'
-      : 'VIDEO_MADE_FOR_KIDS_NOT_MFK';
-    const kidsRadio = page.locator(`tp-yt-paper-radio-button[name="${kidsName}"]`).first();
-    if (await kidsRadio.isVisible({ timeout: 5000 }).catch(() => false)) {
-      await kidsRadio.click();
-    }
+    // 4. Audience (Made for kids) — scroll into view inside dialog so it's NEVER skipped below the fold!
+    stage = 'select_audience';
+    const kidsName = input.madeForKids ? 'VIDEO_MADE_FOR_KIDS_MFK' : 'VIDEO_MADE_FOR_KIDS_NOT_MFK';
+    const selectAudience = async () => {
+      const kidsRadio = page.locator(`tp-yt-paper-radio-button[name="${kidsName}"]`).first();
+      if ((await kidsRadio.count().catch(() => 0)) > 0) {
+        await kidsRadio.scrollIntoViewIfNeeded().catch(() => {});
+        await kidsRadio.click({ timeout: 5000 }).catch(() => {});
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    };
+    await selectAudience();
 
-    // Optional tags under "Show more"
-    if (input.tags && input.tags.length > 0) {
+    // 5. Optional sanitized tags under "Show more"
+    const cleanTags = sanitizeYouTubeTags(input.tags);
+    if (cleanTags && cleanTags.length > 0) {
       const showMore = page.locator('#toggle-button:has-text("Show more"), ytcp-button:has-text("Show more")').first();
-      if (await showMore.isVisible({ timeout: 3000 }).catch(() => false)) {
-        await showMore.click();
-        const tagInput = page.locator('#tags-container input#text-input, input[aria-label="Tags"]').first();
-        if (await tagInput.isVisible({ timeout: 3000 }).catch(() => false)) {
-          await tagInput.click();
-          await page.keyboard.insertText(input.tags.slice(0, 20).join(', '));
-          await page.keyboard.press('Enter');
+      if ((await showMore.count().catch(() => 0)) > 0) {
+        await showMore.scrollIntoViewIfNeeded().catch(() => {});
+        if (await showMore.isVisible({ timeout: 2500 }).catch(() => false)) {
+          await showMore.click();
+          await new Promise((r) => setTimeout(r, 400));
+          const tagInput = page.locator('#tags-container input#text-input, input[aria-label="Tags" i]').first();
+          if ((await tagInput.count().catch(() => 0)) > 0) {
+            await tagInput.scrollIntoViewIfNeeded().catch(() => {});
+            await tagInput.click().catch(() => {});
+            await page.keyboard.insertText(cleanTags.slice(0, 20).join(', '));
+            await page.keyboard.press('Enter');
+          }
         }
       }
     }
 
-    // Capture video URL from upload dialog if present
-    const linkEl = page.locator('a[href*="youtu.be/"], a[href*="youtube.com/watch"]').first();
-    let videoUrl = (await linkEl.getAttribute('href').catch(() => null)) || undefined;
+    const readVideoUrl = async (): Promise<string | undefined> => {
+      const linkEl = page
+        .locator('a[href*="youtu.be/"], a[href*="youtube.com/watch"], a[href*="youtube.com/shorts/"], span.video-url-fadeable a')
+        .first();
+      const href = await linkEl.getAttribute('href').catch(() => null);
+      return href || undefined;
+    };
+    let videoUrl = await readVideoUrl();
 
-    // Advance Next -> Next -> Next to Visibility step
-    const nextBtn = page.locator('#next-button').first();
-    for (let i = 0; i < 3; i++) {
-      await nextBtn.waitFor({ state: 'visible', timeout: 10_000 });
-      await nextBtn.click();
-      await new Promise((r) => setTimeout(r, 700));
-    }
-
-    // Choose visibility
+    // 6. Adaptive Next loop (handles 3-step standard, 4-step monetized channels, AND Shorts cleanly!)
+    stage = 'advance_steps';
     const visName = privacy.toUpperCase(); // PRIVATE, UNLISTED, PUBLIC
     const visRadio = page.locator(`tp-yt-paper-radio-button[name="${visName}"]`).first();
-    await visRadio.waitFor({ state: 'visible', timeout: 10_000 });
-    await visRadio.click();
+    const nextBtn = page.locator('#next-button').first();
 
-    if (!videoUrl) {
-      videoUrl = (await linkEl.getAttribute('href').catch(() => null)) || undefined;
+    let reachedVisibility = false;
+    for (let step = 0; step < 6; step++) {
+      if (await visRadio.isVisible({ timeout: 1200 }).catch(() => false)) {
+        reachedVisibility = true;
+        break;
+      }
+      // If still on Details step (Made for kids unselected), ensure Audience is checked before clicking Next
+      if (step <= 1) await selectAudience();
+
+      await nextBtn.waitFor({ state: 'visible', timeout: 10_000 });
+      // Wait briefly if #next-button is transiently disabled during monetization/check hydration
+      const nextWaitEnd = Date.now() + 12_000;
+      while (Date.now() < nextWaitEnd && (await isCustomControlDisabled(nextBtn))) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      await nextBtn.click();
+      await new Promise((r) => setTimeout(r, 900));
+
+      if (await visRadio.isVisible({ timeout: 1200 }).catch(() => false)) {
+        reachedVisibility = true;
+        break;
+      }
     }
 
-    // Wait until upload finishes AND Save/Publish button is actually enabled
+    if (!reachedVisibility) {
+      throw new Error('Could not reach the YouTube Studio Visibility step (check Details/Monetization validation in diagnostic screenshot).');
+    }
+
+    // 7. Select Visibility
+    stage = 'select_visibility';
+    await visRadio.scrollIntoViewIfNeeded().catch(() => {});
+    await visRadio.click();
+    await new Promise((r) => setTimeout(r, 400));
+    if (!videoUrl) videoUrl = await readVideoUrl();
+
+    // 8. Wait until video upload finishes AND Polymer #done-button is genuinely enabled!
+    stage = 'wait_upload_and_publish';
     const doneBtn = page.locator('#done-button').first();
     await doneBtn.waitFor({ state: 'visible', timeout: 15_000 });
-    const waitDeadline = Date.now() + 240_000;
+
+    const waitDeadline = Date.now() + 300_000;
+    let lastProgressMsg = '';
     while (Date.now() < waitDeadline) {
-      const statusText = (await page.locator('.progress-label').first().textContent().catch(() => '')) || '';
-      const stillUploading = /uploading\s+\d+%/i.test(statusText);
-      const enabled = await doneBtn.isEnabled().catch(() => false);
-      if (!stillUploading && enabled) break;
+      const statusText = (
+        (await page.locator('.progress-label, ytcp-video-upload-progress').first().textContent().catch(() => '')) || ''
+      ).trim();
+      const stillUploading = /uploading\s+\d+%|starting upload/i.test(statusText);
+      if (statusText && statusText !== lastProgressMsg && /\d+%/.test(statusText)) {
+        lastProgressMsg = statusText;
+        logEvent('info', 'youtube', 'upload_progress', `YouTube Studio: ${statusText.slice(0, 120)}`);
+      }
+      const disabled = await isCustomControlDisabled(doneBtn);
+      if (!stillUploading && !disabled) break;
       await new Promise((r) => setTimeout(r, 2000));
     }
 
+    if (await isCustomControlDisabled(doneBtn)) {
+      throw new Error('YouTube Studio Save/Publish button stayed disabled after waiting for upload transfer to complete.');
+    }
+
+    if (!videoUrl) videoUrl = await readVideoUrl();
+    await doneBtn.scrollIntoViewIfNeeded().catch(() => {});
     await doneBtn.click();
-    await new Promise((r) => setTimeout(r, 3500));
 
-    const idMatch = videoUrl?.match(/(?:youtu\.be\/|v=)([A-Za-z0-9_-]{6,})/);
+    // 9. Handle optional "Still checking / Publish anyway" dialog + wait for REAL publish confirmation!
+    stage = 'confirm_publish';
+    let verifiedConfirmed = false;
+    const confirmDeadline = Date.now() + 45_000;
+    while (Date.now() < confirmDeadline) {
+      // Handle "Checks still running — Publish anyway?" confirmation modal if shown
+      const publishAnyway = page
+        .locator('ytcp-confirmation-dialog #confirm-button, ytcp-button#publish-button, button:has-text("Publish anyway")')
+        .first();
+      if (await publishAnyway.isVisible({ timeout: 500 }).catch(() => false)) {
+        await publishAnyway.click().catch(() => {});
+        await new Promise((r) => setTimeout(r, 1200));
+      }
+
+      // Check for real YouTube Studio publish/save confirmation modal
+      const shareDialog = page
+        .locator(
+          'ytcp-video-share-dialog, #dialog-title:has-text("Video published"), #dialog-title:has-text("Video saved"), #dialog-title:has-text("Video scheduled"), #dialog-title:has-text("Video uploaded"), #dialog-title:has-text("Video processing")'
+        )
+        .first();
+      if (await shareDialog.isVisible({ timeout: 800 }).catch(() => false)) {
+        verifiedConfirmed = true;
+        if (!videoUrl) videoUrl = await readVideoUrl();
+        break;
+      }
+
+      // Or the upload wizard dialog itself closed cleanly after saving
+      const wizardVisible = await doneBtn.isVisible({ timeout: 500 }).catch(() => false);
+      if (!wizardVisible) {
+        verifiedConfirmed = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+
+    if (!verifiedConfirmed) {
+      throw new Error('Clicked Save/Publish in YouTube Studio, but confirmation dialog did not appear within 45s.');
+    }
+
+    // Give YouTube Studio 1.5s to finish background telemetry/save before graceful CDP close
+    await new Promise((r) => setTimeout(r, 1500));
+
+    const idMatch = videoUrl?.match(/(?:youtu\.be\/|v=|shorts\/)([A-Za-z0-9_-]{6,})/);
     const videoId = idMatch?.[1];
+    const studioUrl = videoId ? `https://studio.youtube.com/video/${videoId}/edit` : undefined;
 
-    logEvent('success', 'youtube', 'upload_complete', `Published "${input.title}" via YouTube Studio (${privacy})${thumbnailUploaded ? ' + thumbnail' : ''}${videoUrl ? `: ${videoUrl}` : ''}.`, {
-      accountId: account.id,
-      videoId,
-      url: videoUrl,
-      privacy,
-      thumbnailUploaded,
-    });
+    logEvent(
+      'success',
+      'youtube',
+      'upload_complete',
+      `Published "${input.title}" via YouTube Studio (${privacy})${thumbnailUploaded ? ' + thumbnail' : ''}${videoUrl ? `: ${videoUrl}` : ''}.`,
+      {
+        accountId: account.id,
+        videoId,
+        url: videoUrl,
+        privacy,
+        thumbnailUploaded,
+        verifiedConfirmed,
+      }
+    );
 
     return {
       accountId: account.id,
       channelTitle: account.displayName,
       videoId,
       url: videoUrl,
+      studioUrl,
       privacyStatus: privacy,
       thumbnailUploaded,
       thumbnailWarning,
+      warnings: warnings.length > 0 ? warnings : undefined,
+      verifiedConfirmed,
       method: 'browser_session',
     };
+  } catch (err) {
+    const diag = await captureUploadDiagnostic(launched.page, 'youtube', stage);
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    const parts = [diag.detectedBlocker || baseMsg];
+    if (diag.detectedBlocker && diag.detectedBlocker !== baseMsg) parts.push(`Detail (${stage}): ${baseMsg}`);
+    parts.push(`URL: ${diag.pageUrl}`);
+    if (diag.screenshotPath) parts.push(`Diagnostic screenshot: ${diag.screenshotPath}`);
+    const fullMsg = parts.join(' | ');
+    logEvent('error', 'youtube', 'upload_failed', fullMsg, { accountId: account.id, stage, screenshotPath: diag.screenshotPath });
+    throw new Error(fullMsg);
   } finally {
+    cleanupThumb();
     await launched.close();
   }
 }
@@ -935,6 +1340,9 @@ export async function uploadTikTokViaBrowser(input: {
   mode?: 'inbox_draft' | 'direct_post';
   title?: string;
   privacyLevel?: string;
+  disableComment?: boolean;
+  disableDuet?: boolean;
+  disableStitch?: boolean;
   thumbnailPath?: string;
 }): Promise<{
   accountId: string;
@@ -943,6 +1351,8 @@ export async function uploadTikTokViaBrowser(input: {
   status: string;
   coverUploaded: boolean;
   coverWarning?: string;
+  warnings?: string[];
+  verifiedConfirmed: boolean;
   method: 'browser_session';
 }> {
   const account = resolveAccount('tiktok', input.accountId);
@@ -955,10 +1365,9 @@ export async function uploadTikTokViaBrowser(input: {
     throw new Error(`Saved browser session missing for "${account.displayName}". Sign in again in Management.`);
   }
 
-  const filePath = path.resolve(input.filePath);
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`Video file not found: ${filePath}`);
-  }
+  const preflight = await preflightUploadMedia(input.filePath, 'tiktok');
+  const filePath = preflight.resolvedPath;
+  const warnings = [...preflight.warnings];
 
   const settings = getSettings();
   const mode = input.mode ?? settings.tiktokDefaultMode;
@@ -970,9 +1379,11 @@ export async function uploadTikTokViaBrowser(input: {
   });
 
   const launched = await launchProfileBrowser(account.profileDir, 'https://www.tiktok.com/tiktokstudio/upload');
+  let stage = 'open_studio';
+  let cleanupCover = () => {};
   try {
     const page = launched.page;
-    await page.waitForLoadState('domcontentloaded', { timeout: 30_000 });
+    await page.waitForLoadState('domcontentloaded', { timeout: 30_000 }).catch(() => {});
     await new Promise((r) => setTimeout(r, 3000));
 
     if (page.url().includes('/login')) {
@@ -981,62 +1392,70 @@ export async function uploadTikTokViaBrowser(input: {
       );
     }
 
-    const fileInput = page.locator('input[type="file"][accept*="video"], input[type="file"]').first();
-    await fileInput.waitFor({ state: 'attached', timeout: 25_000 });
+    await dismissStudioPopups(page, 'tiktok');
+
+    // 1. Locate upload input (supports both direct TikTok Studio page AND embedded iframe)
+    stage = 'attach_file';
+    const { surface, fileInput } = await findTikTokUploadSurface(page);
     await fileInput.setInputFiles(filePath);
     logEvent('info', 'tiktok', 'upload_file_selected', `Attached ${path.basename(filePath)} in TikTok Studio.`);
 
-    // Wait for caption editor to appear
-    const captionBox = page.locator('div[contenteditable="true"]').first();
+    // 2. Wait for caption editor & fill caption cleanly
+    stage = 'fill_caption';
+    const captionBox = surface
+      .locator(
+        'div.public-DraftEditor-content, div[contenteditable="true"][role="textbox"], .caption-editor [contenteditable="true"], div[contenteditable="true"]'
+      )
+      .first();
     await captionBox.waitFor({ state: 'visible', timeout: 60_000 });
+    await dismissStudioPopups(surface, 'tiktok');
 
     if (input.title) {
-      await captionBox.click();
-      await page.keyboard.press('Control+A');
-      await page.keyboard.press('Backspace');
-      await page.keyboard.insertText(input.title.slice(0, 2200));
+      await fillContentEditable(page, captionBox, input.title.slice(0, 2200));
     }
 
-    // Optional custom cover image upload inside TikTok Studio
+    // 3. Optional custom cover image upload inside TikTok Studio
+    stage = 'upload_cover';
     let coverUploaded = false;
     let coverWarning: string | undefined;
     if (input.thumbnailPath) {
-      const coverPath = path.resolve(input.thumbnailPath);
-      if (!fs.existsSync(coverPath)) {
-        coverWarning = `Cover image not found: ${coverPath}`;
-      } else if (!/\.(png|jpe?g|webp)$/i.test(coverPath)) {
-        coverWarning = 'Cover image must be a .png, .jpg, .jpeg, or .webp image.';
-      } else {
-        try {
-          const editCoverBtn = page.locator('div:text-is("Edit cover"), button:has-text("Edit cover")').first();
-          if (await editCoverBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
-            await editCoverBtn.click();
-            await new Promise((r) => setTimeout(r, 800));
-            const uploadTab = page.locator('div:text-is("Upload cover"), button:has-text("Upload cover")').first();
-            if (await uploadTab.isVisible({ timeout: 3000 }).catch(() => false)) {
-              await uploadTab.click();
-            }
-            const imgInput = page.locator('input[type="file"][accept*="image"]').first();
-            await imgInput.waitFor({ state: 'attached', timeout: 5000 });
-            await imgInput.setInputFiles(coverPath);
-            await new Promise((r) => setTimeout(r, 1200));
-            const confirmBtn = page.locator('button:text-is("Confirm"), button:text-is("Save")').first();
-            if (await confirmBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-              await confirmBtn.click();
-              await new Promise((r) => setTimeout(r, 800));
-            }
-            coverUploaded = true;
-            logEvent('info', 'tiktok', 'thumbnail_attached', `Uploaded custom cover ${path.basename(coverPath)} in TikTok Studio.`);
-          } else {
-            coverWarning = 'TikTok Studio "Edit cover" button was not found on this page version.';
+      try {
+        const prepared = await prepareUploadThumbnail(input.thumbnailPath, 5_000_000);
+        cleanupCover = prepared.cleanup;
+        const editCoverBtn = surface
+          .locator('div:text-is("Edit cover"), button:has-text("Edit cover"), [data-e2e="edit_cover_button"]')
+          .first();
+        if (await editCoverBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+          await editCoverBtn.click();
+          await new Promise((r) => setTimeout(r, 900));
+          const uploadTab = surface
+            .locator('div:text-is("Upload cover"), button:has-text("Upload cover"), [role="tab"]:has-text("Upload cover")')
+            .first();
+          if (await uploadTab.isVisible({ timeout: 3500 }).catch(() => false)) {
+            await uploadTab.click();
+            await new Promise((r) => setTimeout(r, 500));
           }
-        } catch (err) {
-          coverWarning = `Could not upload custom cover: ${err instanceof Error ? err.message : String(err)}`;
+          const imgInput = surface.locator('input[type="file"][accept*="image"]').first();
+          await imgInput.waitFor({ state: 'attached', timeout: 6000 });
+          await imgInput.setInputFiles(prepared.path);
+          await new Promise((r) => setTimeout(r, 1500));
+          const confirmBtn = surface.locator('button:text-is("Confirm"), button:text-is("Save")').first();
+          if (await confirmBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
+            await confirmBtn.click();
+            await new Promise((r) => setTimeout(r, 900));
+          }
+          coverUploaded = true;
+          logEvent('info', 'tiktok', 'thumbnail_attached', `Uploaded custom cover ${path.basename(input.thumbnailPath)} in TikTok Studio.`);
+        } else {
+          coverWarning = 'TikTok Studio "Edit cover" button was not found on this page version.';
         }
+      } catch (err) {
+        coverWarning = `Could not upload custom cover: ${err instanceof Error ? err.message : String(err)}`;
       }
     }
 
-    // Select privacy dropdown option when direct posting with explicit privacyLevel
+    // 4. Select privacy dropdown option when direct posting with explicit privacyLevel
+    stage = 'select_privacy';
     if (mode === 'direct_post' && input.privacyLevel) {
       const labelMap: Record<string, string> = {
         SELF_ONLY: 'Only you',
@@ -1046,10 +1465,16 @@ export async function uploadTikTokViaBrowser(input: {
       };
       const targetLabel = labelMap[input.privacyLevel];
       if (targetLabel) {
-        const dropdown = page.locator('[data-e2e="video_visibility_container"] button, .select-trigger, [role="combobox"]').first();
-        if (await dropdown.isVisible({ timeout: 3000 }).catch(() => false)) {
+        const dropdown = surface
+          .locator('[data-e2e="video_visibility_container"] button, [data-e2e="video_visibility_container"] [role="combobox"], .select-trigger, [role="combobox"]')
+          .first();
+        if (await dropdown.isVisible({ timeout: 4000 }).catch(() => false)) {
+          await dropdown.scrollIntoViewIfNeeded().catch(() => {});
           await dropdown.click();
-          const opt = page.locator(`[role="option"]:has-text("${targetLabel}"), li:has-text("${targetLabel}")`).first();
+          await new Promise((r) => setTimeout(r, 400));
+          const opt = surface
+            .locator(`[role="option"]:has-text("${targetLabel}"), li:has-text("${targetLabel}"), div[role="menuitem"]:has-text("${targetLabel}")`)
+            .first();
           if (await opt.isVisible({ timeout: 3000 }).catch(() => false)) {
             await opt.click();
           }
@@ -1057,34 +1482,103 @@ export async function uploadTikTokViaBrowser(input: {
       }
     }
 
-    // Exact text match so "Post" never accidentally matches "Posts" nav item.
+    // 5. Optional comment/duet/stitch toggles
+    const togglePairs: Array<[boolean | undefined, string]> = [
+      [input.disableComment, 'Comment'],
+      [input.disableDuet, 'Duet'],
+      [input.disableStitch, 'Stitch'],
+    ];
+    for (const [shouldDisable, label] of togglePairs) {
+      if (!shouldDisable) continue;
+      try {
+        const cb = surface.locator(`label:has-text("${label}") input[type="checkbox"]`).first();
+        if ((await cb.count().catch(() => 0)) > 0 && (await cb.isChecked().catch(() => false))) {
+          await cb.uncheck().catch(async () => {
+            await surface.locator(`label:has-text("${label}")`).first().click();
+          });
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // 6. Wait for upload completion AND Post / Save draft button to be genuinely enabled!
+    stage = 'wait_upload_and_submit';
     const actionBtn =
       mode === 'inbox_draft'
-        ? page.locator('button[data-e2e="save_draft_button"], button:text-is("Save draft")').first()
-        : page.locator('button[data-e2e="post_video_button"], button:text-is("Post")').first();
+        ? surface.locator('button[data-e2e="save_draft_button"], button:text-is("Save draft"), div[role="button"]:text-is("Save draft")').first()
+        : surface.locator('button[data-e2e="post_video_button"], .btn-post button, button:text-is("Post"), div[role="button"]:text-is("Post")').first();
 
-    await actionBtn.waitFor({ state: 'visible', timeout: 30_000 });
+    await actionBtn.waitFor({ state: 'visible', timeout: 45_000 });
+    await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
 
     const enableDeadline = Date.now() + 240_000;
     while (Date.now() < enableDeadline) {
-      const disabled = await actionBtn.isDisabled().catch(() => true);
-      if (!disabled) break;
+      const disabled = await isCustomControlDisabled(actionBtn);
+      const uploadingText = await surface
+        .locator('text=/Uploading\\s+\\d+%/i')
+        .first()
+        .isVisible({ timeout: 300 })
+        .catch(() => false);
+      if (!disabled && !uploadingText) break;
       await new Promise((r) => setTimeout(r, 2000));
     }
 
+    if (await isCustomControlDisabled(actionBtn)) {
+      throw new Error(`TikTok Studio "${mode === 'inbox_draft' ? 'Save draft' : 'Post'}" button stayed disabled after upload wait.`);
+    }
+
     await actionBtn.click();
-    // Wait briefly for confirmation modal / navigation
-    await Promise.race([
-      page.waitForURL((u) => !u.pathname.includes('/upload'), { timeout: 12_000 }).catch(() => {}),
-      page.locator('div:has-text("uploaded"), div:has-text("published"), div:has-text("saved to drafts")').first().waitFor({ state: 'visible', timeout: 12_000 }).catch(() => {}),
-      new Promise((r) => setTimeout(r, 5000)),
-    ]);
+
+    // 7. Handle TikTok Studio's 2025/2026 "Continue to post?" / "Post now" confirmation modal AND verify completion!
+    stage = 'confirm_publish';
+    let verifiedConfirmed = false;
+    const confirmDeadline = Date.now() + 45_000;
+    while (Date.now() < confirmDeadline) {
+      const confirmModalBtn = surface
+        .locator(
+          'button:text-is("Post now"), button:text-is("Continue to post"), button:text-is("Confirm"), button:text-is("Publish"), [data-e2e="confirm_post_button"]'
+        )
+        .first();
+      if (await confirmModalBtn.isVisible({ timeout: 600 }).catch(() => false)) {
+        await confirmModalBtn.click().catch(() => {});
+        await new Promise((r) => setTimeout(r, 1200));
+      }
+
+      const curUrl = page.url();
+      if (!curUrl.includes('/upload') && (curUrl.includes('/content') || curUrl.includes('/manage') || curUrl.includes('/tiktokstudio'))) {
+        verifiedConfirmed = true;
+        break;
+      }
+
+      const successBanner = surface
+        .locator(
+          'div:has-text("Your video has been uploaded"), div:has-text("Your video is being uploaded"), div:has-text("Manage your posts"), div:has-text("saved to drafts"), div:has-text("Draft saved"), button:has-text("Manage your posts")'
+        )
+        .first();
+      if (await successBanner.isVisible({ timeout: 700 }).catch(() => false)) {
+        verifiedConfirmed = true;
+        break;
+      }
+
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+
+    if (!verifiedConfirmed) {
+      throw new Error(
+        `Clicked "${mode === 'inbox_draft' ? 'Save draft' : 'Post'}" in TikTok Studio, but no publish/draft confirmation appeared within 45s (TikTok may have shown a CAPTCHA or content-check dialog).`
+      );
+    }
+
+    // Wait 1.5s for request commit before graceful CDP close
+    await new Promise((r) => setTimeout(r, 1500));
 
     const status = mode === 'inbox_draft' ? 'SAVED_AS_DRAFT' : 'POSTED';
     logEvent('success', 'tiktok', 'upload_complete', `Uploaded video to TikTok Studio (${status}).`, {
       accountId: account.id,
       mode,
       status,
+      verifiedConfirmed,
     });
 
     return {
@@ -1094,9 +1588,22 @@ export async function uploadTikTokViaBrowser(input: {
       status,
       coverUploaded,
       coverWarning,
+      warnings: warnings.length > 0 ? warnings : undefined,
+      verifiedConfirmed,
       method: 'browser_session',
     };
+  } catch (err) {
+    const diag = await captureUploadDiagnostic(launched.page, 'tiktok', stage);
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    const parts = [diag.detectedBlocker || baseMsg];
+    if (diag.detectedBlocker && diag.detectedBlocker !== baseMsg) parts.push(`Detail (${stage}): ${baseMsg}`);
+    parts.push(`URL: ${diag.pageUrl}`);
+    if (diag.screenshotPath) parts.push(`Diagnostic screenshot: ${diag.screenshotPath}`);
+    const fullMsg = parts.join(' | ');
+    logEvent('error', 'tiktok', 'upload_failed', fullMsg, { accountId: account.id, stage, screenshotPath: diag.screenshotPath });
+    throw new Error(fullMsg);
   } finally {
+    cleanupCover();
     await launched.close();
   }
 }

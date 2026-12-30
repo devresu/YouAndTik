@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { analyzeAudioBeats } from './beats.js';
-import { mixAudioTracks, type MixAudioTrack } from './audio.js';
+import { generateProceduralAudio, mixAudioTracks, type MixAudioTrack, type SfxPreset } from './audio.js';
 import {
   buildH264EncodeArgs,
+  buildRec709ColorArgs,
   detectHardwareEncoder,
   escapeFilterPath,
   getStudioSubdir,
@@ -38,23 +39,117 @@ export type ColorGradePreset =
 
 export type TransitionType =
   | 'none'
+  // Cinema motion transitions (mapped to crisp directional/zoom/flash/glitch splices + cut-centered VFX)
+  | 'whip_left'
+  | 'whip_right'
+  | 'whip_up'
+  | 'whip_down'
+  | 'zoom_in_blur'
+  | 'zoom_out_blur'
+  | 'flash_white_cut'
+  | 'flash_warm_cut'
+  | 'flash_black_cut'
+  | 'glitch_cut'
+  | 'rgb_split_cut'
+  | 'spin_cw'
+  | 'spin_ccw'
+  | 'stinger'
+  | 'luma_matte'
+  | 'custom_xfade'
+  // All 57 native FFmpeg xfade transitions
   | 'fade'
   | 'fadeblack'
   | 'fadewhite'
+  | 'fadegrays'
+  | 'fadefast'
+  | 'fadeslow'
   | 'wipeleft'
   | 'wiperight'
   | 'wipeup'
   | 'wipedown'
+  | 'wipetl'
+  | 'wipetr'
+  | 'wipebl'
+  | 'wipebr'
   | 'slideleft'
   | 'slideright'
+  | 'slideup'
+  | 'slidedown'
+  | 'smoothleft'
+  | 'smoothright'
+  | 'smoothup'
+  | 'smoothdown'
   | 'circleopen'
   | 'circleclose'
-  | 'pixelize'
+  | 'circlecrop'
+  | 'rectcrop'
+  | 'distance'
   | 'radial'
-  | 'smoothleft'
-  | 'zoomin'
+  | 'vertopen'
+  | 'vertclose'
+  | 'horzopen'
+  | 'horzclose'
   | 'dissolve'
-  | 'hblur';
+  | 'pixelize'
+  | 'diagtl'
+  | 'diagtr'
+  | 'diagbl'
+  | 'diagbr'
+  | 'hlslice'
+  | 'hrslice'
+  | 'vuslice'
+  | 'vdslice'
+  | 'hblur'
+  | 'squeezeh'
+  | 'squeezev'
+  | 'zoomin'
+  | 'hlwind'
+  | 'hrwind'
+  | 'vuwind'
+  | 'vdwind'
+  | 'coverleft'
+  | 'coverright'
+  | 'coverup'
+  | 'coverdown'
+  | 'revealleft'
+  | 'revealright'
+  | 'revealup'
+  | 'revealdown';
+
+const NATIVE_XFADE_SET = new Set<string>([
+  'fade', 'fadeblack', 'fadewhite', 'fadegrays', 'fadefast', 'fadeslow',
+  'wipeleft', 'wiperight', 'wipeup', 'wipedown', 'wipetl', 'wipetr', 'wipebl', 'wipebr',
+  'slideleft', 'slideright', 'slideup', 'slidedown',
+  'smoothleft', 'smoothright', 'smoothup', 'smoothdown',
+  'circleopen', 'circleclose', 'circlecrop', 'rectcrop', 'distance', 'radial',
+  'vertopen', 'vertclose', 'horzopen', 'horzclose', 'dissolve', 'pixelize',
+  'diagtl', 'diagtr', 'diagbl', 'diagbr', 'hlslice', 'hrslice', 'vuslice', 'vdslice',
+  'hblur', 'squeezeh', 'squeezev', 'zoomin', 'hlwind', 'hrwind', 'vuwind', 'vdwind',
+  'coverleft', 'coverright', 'coverup', 'coverdown', 'revealleft', 'revealright', 'revealup', 'revealdown',
+]);
+
+interface CinemaTransitionSpec {
+  xfade: string;
+  vfxType?: TimedVfxEvent['type'];
+  vfxIntensity?: number;
+  defaultSfx: SfxPreset;
+}
+
+const CINEMA_TRANSITION_MAP: Record<string, CinemaTransitionSpec> = {
+  whip_left: { xfade: 'slideleft', vfxType: 'blur_soft', vfxIntensity: 1.15, defaultSfx: 'swipe_fast' },
+  whip_right: { xfade: 'slideright', vfxType: 'blur_soft', vfxIntensity: 1.15, defaultSfx: 'swipe_fast' },
+  whip_up: { xfade: 'slideup', vfxType: 'blur_soft', vfxIntensity: 1.15, defaultSfx: 'swipe_fast' },
+  whip_down: { xfade: 'slidedown', vfxType: 'blur_soft', vfxIntensity: 1.15, defaultSfx: 'swipe_fast' },
+  zoom_in_blur: { xfade: 'zoomin', vfxType: 'zoom_punch', vfxIntensity: 1.35, defaultSfx: 'whoosh' },
+  zoom_out_blur: { xfade: 'hblur', vfxType: 'zoom_punch', vfxIntensity: 1.25, defaultSfx: 'whoosh' },
+  flash_white_cut: { xfade: 'fadewhite', vfxType: 'flash_white', vfxIntensity: 1.3, defaultSfx: 'impact_boom' },
+  flash_warm_cut: { xfade: 'fadewhite', vfxType: 'glow_bloom', vfxIntensity: 1.5, defaultSfx: 'whoosh' },
+  flash_black_cut: { xfade: 'fadeblack', vfxType: 'flash_black', vfxIntensity: 1.2, defaultSfx: 'bass_drop' },
+  glitch_cut: { xfade: 'pixelize', vfxType: 'rgb_glitch', vfxIntensity: 1.4, defaultSfx: 'glitch' },
+  rgb_split_cut: { xfade: 'dissolve', vfxType: 'rgb_glitch', vfxIntensity: 1.3, defaultSfx: 'glitch' },
+  spin_cw: { xfade: 'radial', vfxType: 'blur_soft', vfxIntensity: 1.1, defaultSfx: 'whoosh' },
+  spin_ccw: { xfade: 'circleopen', vfxType: 'blur_soft', vfxIntensity: 1.1, defaultSfx: 'whoosh' },
+};
 
 export interface TimelineClip {
   path?: string; // video or image; omit for solid color card
@@ -77,6 +172,14 @@ export interface TimelineClip {
   removeSilence?: boolean | { thresholdDb?: number; minSilenceSec?: number; paddingSec?: number };
   transitionOut?: TransitionType;
   transitionDurationSec?: number;
+  transitionStingerPath?: string; // Alpha WebM/MOV/ProRes stinger overlay centered on this cut
+  transitionCutPoint?: number; // 0.25..0.75 (default 0.5) — where stinger peaks at 100% coverage
+  transitionMattePath?: string; // Grayscale luma matte MP4 (0=Clip A -> 255=Clip B) blended via maskedmerge
+  transitionXfadeExpr?: string; // Custom FFmpeg xfade expression when transitionOut="custom_xfade"
+  transitionSfx?: 'auto' | 'none' | SfxPreset | string; // Synced transition SFX (auto/preset or custom audio path)
+  transitionSfxVolume?: number; // 0.1..1.5 (default 0.65)
+  jCutSec?: number; // Modern J-cut: next clip's audio starts this many seconds BEFORE the visual cut (0..3s)
+  lCutSec?: number; // Modern L-cut: this clip's audio lingers this many seconds AFTER the visual cut (0..3s)
 }
 
 export interface OverlayKeyframe {
@@ -186,6 +289,7 @@ export interface EditVideoInput {
   sfxEvents?: SfxCue[];
   denoiseOriginalAudio?: boolean;
   normalizeAudio?: boolean;
+  audioCrossfadeCurve?: 'qsin' | 'exp' | 'tri' | 'log' | 'nofade'; // Modern default: qsin (smooth S-curve)
   quality?: 'draft_fast' | 'shorts_tiktok' | 'youtube_1080p' | 'youtube_4k' | 'high_bitrate' | 'cinema_master';
 }
 
@@ -504,8 +608,14 @@ export async function editVideo(input: EditVideoInput): Promise<{
               startSec: seg.st,
               endSec: seg.en,
               removeSilence: false,
-              // Preserve the original clip's transitionOut on the final speech segment!
+              // Preserve the original clip's outgoing transition config on the final speech segment!
               transitionOut: isLast ? clip.transitionOut : 'none',
+              transitionStingerPath: isLast ? clip.transitionStingerPath : undefined,
+              transitionMattePath: isLast ? clip.transitionMattePath : undefined,
+              transitionXfadeExpr: isLast ? clip.transitionXfadeExpr : undefined,
+              transitionSfx: isLast ? clip.transitionSfx : 'none',
+              jCutSec: isLast ? clip.jCutSec : undefined,
+              lCutSec: isLast ? clip.lCutSec : undefined,
             });
           });
           continue;
@@ -542,8 +652,8 @@ export async function editVideo(input: EditVideoInput): Promise<{
         const bg = sanitizeHexColor(clip.backgroundColor, '#09090b');
         args.push(
           '-f', 'lavfi', '-i', `color=c=${bg}:s=${width}x${height}:r=${fps}:d=${clipDur}`,
-          '-f', 'lavfi', '-t', String(clipDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100',
-          '-filter_complex', `[0:v]format=yuv420p,setsar=1[v];[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a]`,
+          '-f', 'lavfi', '-t', String(clipDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+          '-filter_complex', `[0:v]format=yuv420p,setsar=1[v];[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a]`,
           '-map', '[v]', '-map', '[a]'
         );
       } else {
@@ -554,19 +664,22 @@ export async function editVideo(input: EditVideoInput): Promise<{
         if (IMAGE_EXTS.has(ext)) {
           const totalFrames = Math.ceil(clipDur * fps);
           args.push('-loop', '1', '-t', String(clipDur), '-i', src);
-          args.push('-f', 'lavfi', '-t', String(clipDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+          args.push('-f', 'lavfi', '-t', String(clipDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
           const vf =
             clip.kenBurns !== false
               ? `[0:v]scale=${width * 2}:${height * 2}:force_original_aspect_ratio=increase,crop=${width * 2}:${height * 2},zoompan=z='min(zoom+0.0009,1.14)':d=${totalFrames}:s=${width}x${height}:fps=${fps},setsar=1,format=yuv420p[v]`
               : `[0:v]${buildFitFilter(fitMode, width, height, padColor, transforms.join(','))},fps=${fps},format=yuv420p[v]`;
-          args.push('-filter_complex', `${vf};[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a]`, '-map', '[v]', '-map', '[a]');
+          args.push('-filter_complex', `${vf};[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a]`, '-map', '[v]', '-map', '[a]');
         } else {
           const meta = await probeHasAudio(ffprobe, src);
           const trimStart = Math.max(0, clip.startSec ?? 0);
           const trimEnd = clip.endSec !== undefined ? Math.min(meta.durationSec || clip.endSec, clip.endSec) : meta.durationSec;
           const rawLen = Math.max(0.2, trimEnd > trimStart ? trimEnd - trimStart : meta.durationSec || clipDur);
+          const basePlayLen = rawLen / speed;
           const freezeDur = clip.freezeAtSec !== undefined ? Math.max(0.2, Math.min(10, clip.freezeDurationSec ?? 1.2)) : 0;
-          clipDur = rawLen / speed + freezeDur;
+          const midFreeze = freezeDur > 0 && clip.freezeAtSec !== undefined && clip.freezeAtSec > 0.1 && clip.freezeAtSec < basePlayLen - 0.1;
+          const freezeAt = midFreeze ? clip.freezeAtSec! : basePlayLen;
+          clipDur = basePlayLen + freezeDur;
           useVideoAudio = meta.hasAudio && !clip.mute;
 
           const preFlags: string[] = [];
@@ -577,11 +690,26 @@ export async function editVideo(input: EditVideoInput): Promise<{
           }
 
           if (!useVideoAudio) {
-            args.push('-f', 'lavfi', '-t', String(clipDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+            args.push('-f', 'lavfi', '-t', String(clipDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
+          } else if (midFreeze) {
+            args.push('-f', 'lavfi', '-t', String(freezeDur), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
           }
 
           const fitChain = buildFitFilter(fitMode, width, height, padColor, transforms.join(','));
-          const freezeV = freezeDur > 0 ? `,tpad=stop_mode=clone:stop_duration=${freezeDur.toFixed(3)}` : '';
+          const oneFrame = (1 / fps).toFixed(4);
+          let videoGraph = '';
+          if (midFreeze) {
+            videoGraph =
+              `[0:v]${fitChain},fps=${fps},format=yuv420p,split=3[vfh][vfm][vft];` +
+              `[vfh]trim=0:${freezeAt.toFixed(3)},setpts=PTS-STARTPTS[vh];` +
+              `[vfm]trim=${freezeAt.toFixed(3)}:${(freezeAt + Number(oneFrame)).toFixed(3)},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=${freezeDur.toFixed(3)},trim=0:${freezeDur.toFixed(3)},setpts=PTS-STARTPTS[vm];` +
+              `[vft]trim=${freezeAt.toFixed(3)},setpts=PTS-STARTPTS[vt];` +
+              `[vh][vm][vt]concat=n=3:v=1:a=0,fps=${fps},format=yuv420p[v]`;
+          } else {
+            const freezeV = freezeDur > 0 ? `,tpad=stop_mode=clone:stop_duration=${freezeDur.toFixed(3)}` : '';
+            videoGraph = `[0:v]${fitChain}${freezeV},fps=${fps},format=yuv420p[v]`;
+          }
+
           let audioChain = '';
           if (useVideoAudio) {
             const aParts: string[] = [];
@@ -597,23 +725,27 @@ export async function editVideo(input: EditVideoInput): Promise<{
             }
             if (Math.abs(sp - 1) > 0.01) aParts.push(`atempo=${sp.toFixed(4)}`);
             if (input.denoiseOriginalAudio) aParts.push('highpass=f=80', 'afftdn=nf=-24');
-            if (freezeDur > 0) aParts.push(`apad=pad_dur=${freezeDur.toFixed(3)}`);
-            aParts.push(`volume=${clip.volume ?? 1}`, 'aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo');
-            audioChain = `[0:a]${aParts.join(',')}[a]`;
+            aParts.push(`volume=${clip.volume ?? 1}`, 'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo');
+            if (midFreeze) {
+              audioChain =
+                `[0:a]${aParts.join(',')},asplit=2[afh][aft];` +
+                `[afh]atrim=0:${freezeAt.toFixed(3)},asetpts=PTS-STARTPTS[ah];` +
+                `[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,atrim=0:${freezeDur.toFixed(3)},asetpts=PTS-STARTPTS[am];` +
+                `[aft]atrim=${freezeAt.toFixed(3)},asetpts=PTS-STARTPTS[at];` +
+                `[ah][am][at]concat=n=3:v=0:a=1[a]`;
+            } else {
+              if (freezeDur > 0) aParts.push(`apad=pad_dur=${freezeDur.toFixed(3)}`);
+              audioChain = `[0:a]${aParts.join(',')}[a]`;
+            }
           } else {
-            audioChain = '[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a]';
+            audioChain = '[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a]';
           }
 
-          args.push(
-            '-filter_complex',
-            `[0:v]${fitChain}${freezeV},fps=${fps},format=yuv420p[v];${audioChain}`,
-            '-map', '[v]',
-            '-map', '[a]'
-          );
+          args.push('-filter_complex', `${videoGraph};${audioChain}`, '-map', '[v]', '-map', '[a]');
         }
       }
 
-      args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '18', '-c:a', 'aac', '-b:a', '192k', '-shortest', segOut);
+      args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '18', '-video_track_timescale', '90000', '-c:a', 'aac', '-ar', '48000', '-b:a', '192k', '-shortest', segOut);
       const r = await runCommand(ffmpeg, args, 240_000);
       if (r.code !== 0) {
         throw new Error(`Failed normalizing clip ${i + 1}: ${r.stderr.slice(-900)}`);
@@ -623,18 +755,80 @@ export async function editVideo(input: EditVideoInput): Promise<{
         path: segOut,
         durationSec: probed.durationSec || clipDur,
         transitionOut: clip.transitionOut ?? 'none',
-        transitionDurationSec: Math.max(0.15, Math.min(1.5, clip.transitionDurationSec ?? 0.45)),
+        transitionDurationSec: Math.max(0.15, Math.min(2.5, clip.transitionDurationSec ?? 0.45)),
+        transitionStingerPath: clip.transitionStingerPath,
+        transitionCutPoint: Math.max(0.25, Math.min(0.75, clip.transitionCutPoint ?? 0.5)),
+        transitionMattePath: clip.transitionMattePath,
+        transitionXfadeExpr: clip.transitionXfadeExpr,
+        transitionSfx: clip.transitionSfx,
+        transitionSfxVolume: Math.max(0.1, Math.min(1.5, clip.transitionSfxVolume ?? 0.65)),
+        jCutSec: Math.max(0, Math.min(3.0, clip.jCutSec ?? 0)),
+        lCutSec: Math.max(0, Math.min(3.0, clip.lCutSec ?? 0)),
       };
     });
 
-    // 3. Join clips (real FFmpeg xfade + acrossfade transitions when requested!)
+    // 3. Join clips — supports all 57 FFmpeg xfade transitions, custom_xfade expressions,
+    //    12 cinema motion cuts (whip/zoom/flash/glitch/spin), custom alpha stingers,
+    //    grayscale luma mattes (maskedmerge), J-cut/L-cut audio overlaps, and auto-synced transition SFX!
+    const audioCurve = input.audioCrossfadeCurve ?? 'qsin';
+    const autoTransitionVfx: TimedVfxEvent[] = [];
+    const autoStingerOverlays: TimelineOverlay[] = [];
+    const autoTransitionSfx: SfxCue[] = [];
+    const generatedSfxCache = new Map<string, { path: string; durationSec: number }>();
+
+    async function scheduleTransitionSfx(
+      sfxOpt: string | undefined,
+      defaultPreset: SfxPreset,
+      cutTimeSec: number,
+      trDurSec: number,
+      volume: number
+    ) {
+      if (!sfxOpt || sfxOpt === 'none') return;
+      if (sfxOpt !== 'auto' && fs.existsSync(path.resolve(sfxOpt))) {
+        const resolved = path.resolve(sfxOpt);
+        const m = await probeHasAudio(ffprobe, resolved);
+        const at = Math.max(0, cutTimeSec - (m.durationSec || trDurSec) * 0.45);
+        autoTransitionSfx.push({ path: resolved, atSec: at, volume });
+        return;
+      }
+      const presetName = (sfxOpt === 'auto' ? defaultPreset : sfxOpt) as SfxPreset;
+      const cacheKey = `${presetName}_${Math.round(trDurSec * 10)}`;
+      let cached = generatedSfxCache.get(cacheKey);
+      if (!cached) {
+        const dur = Math.max(0.3, Math.min(1.5, trDurSec + 0.12));
+        const res = await generateProceduralAudio({
+          kind: 'sfx',
+          preset: presetName,
+          durationSec: dur,
+          outputPath: path.join(tmpDir, `tr-sfx-${cacheKey}.wav`),
+        });
+        cached = { path: res.audioPath, durationSec: res.durationSec };
+        generatedSfxCache.set(cacheKey, cached);
+      }
+      const at = Math.max(0, cutTimeSec - cached.durationSec * 0.45);
+      autoTransitionSfx.push({ path: cached.path, atSec: at, volume });
+    }
+
     let joinedPath = path.join(tmpDir, 'joined.mp4');
-    const hasTransitions =
-      renderedClips.length > 1 && renderedClips.slice(0, -1).some((c) => c.transitionOut && c.transitionOut !== 'none');
+    const hasAnyTransitionFeature =
+      renderedClips.length > 1 &&
+      renderedClips.slice(0, -1).some(
+        (c) =>
+          (c.transitionOut && c.transitionOut !== 'none') ||
+          Boolean(c.transitionStingerPath) ||
+          Boolean(c.transitionMattePath) ||
+          c.jCutSec > 0.05 ||
+          c.lCutSec > 0.05 ||
+          (c.transitionSfx && c.transitionSfx !== 'none')
+      );
+
+    const needsPairwiseJoin =
+      renderedClips.length > 1 &&
+      renderedClips.slice(0, -1).some((c) => Boolean(c.transitionMattePath) || c.jCutSec > 0.05 || c.lCutSec > 0.05);
 
     if (renderedClips.length === 1) {
       joinedPath = renderedClips[0].path;
-    } else if (!hasTransitions) {
+    } else if (!hasAnyTransitionFeature) {
       const listPath = path.join(tmpDir, 'concat.txt');
       fs.writeFileSync(
         listPath,
@@ -643,47 +837,227 @@ export async function editVideo(input: EditVideoInput): Promise<{
       );
       const r = await runCommand(ffmpeg, ['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', joinedPath], 180_000);
       if (r.code !== 0) throw new Error(`Concat failed: ${r.stderr.slice(-700)}`);
-    } else {
+    } else if (!needsPairwiseJoin) {
+      // Fast single-pass xfade chain with normalized timebase (settb=AVTB,fps=fps) — zero timebase mismatch!
       const args: string[] = ['-y'];
       for (const c of renderedClips) args.push('-i', c.path);
 
       const fc: string[] = [];
-      let vPrev = '[0:v]';
+      for (let i = 0; i < renderedClips.length; i++) {
+        fc.push(`[${i}:v]settb=AVTB,fps=${fps},format=yuv420p[vn${i}]`);
+      }
+      let vPrev = '[vn0]';
       let aPrev = '[0:a]';
       let accDur = renderedClips[0].durationSec;
 
       for (let i = 1; i < renderedClips.length; i++) {
-        const trans = renderedClips[i - 1].transitionOut;
-        const trDur =
-          trans === 'none'
-            ? 0.04
-            : Math.min(
-                renderedClips[i - 1].transitionDurationSec,
-                renderedClips[i - 1].durationSec * 0.45,
-                renderedClips[i].durationSec * 0.45
-              );
+        const prevClip = renderedClips[i - 1];
+        const nextClip = renderedClips[i];
+        const hasStinger = Boolean(prevClip.transitionStingerPath);
+        const trans = hasStinger ? 'stinger' : prevClip.transitionOut;
+        const cinema = CINEMA_TRANSITION_MAP[trans];
+        const isCutOnly = trans === 'none' || trans === 'stinger';
+
+        const trDur = isCutOnly
+          ? 0.04
+          : Math.min(prevClip.transitionDurationSec, prevClip.durationSec * 0.45, nextClip.durationSec * 0.45);
         const offset = Math.max(0, accDur - trDur);
+        const cutCenter = offset + trDur * 0.5;
         const vOut = i === renderedClips.length - 1 ? '[vjoin]' : `[vx${i}]`;
         const aOut = i === renderedClips.length - 1 ? '[ajoin]' : `[ax${i}]`;
-        const xfadeType = trans === 'none' ? 'fade' : trans;
 
-        fc.push(`${vPrev}[${i}:v]xfade=transition=${xfadeType}:duration=${trDur.toFixed(3)}:offset=${offset.toFixed(3)}${vOut}`);
-        fc.push(`${aPrev}[${i}:a]acrossfade=d=${trDur.toFixed(3)}:c1=tri:c2=tri${aOut}`);
+        let xfadeExpr = 'transition=fade';
+        if (trans === 'custom_xfade' && prevClip.transitionXfadeExpr?.trim()) {
+          const safeExpr = prevClip.transitionXfadeExpr.trim().replace(/[;|\r\n`']/g, '');
+          xfadeExpr = `transition=custom:expr='${safeExpr}'`;
+        } else if (cinema) {
+          xfadeExpr = `transition=${cinema.xfade}`;
+        } else if (NATIVE_XFADE_SET.has(trans)) {
+          xfadeExpr = `transition=${trans}`;
+        }
+
+        fc.push(`${vPrev}[vn${i}]xfade=${xfadeExpr}:duration=${trDur.toFixed(3)}:offset=${offset.toFixed(3)}${vOut}`);
+        fc.push(`${aPrev}[${i}:a]acrossfade=d=${trDur.toFixed(3)}:c1=${audioCurve}:c2=${audioCurve}${aOut}`);
+
+        if (cinema?.vfxType) {
+          const half = Math.max(0.08, trDur * 0.55);
+          autoTransitionVfx.push({
+            type: cinema.vfxType,
+            startSec: Math.max(0, cutCenter - half),
+            endSec: cutCenter + half,
+            intensity: cinema.vfxIntensity ?? 1.2,
+          });
+        }
+
+        if (hasStinger && prevClip.transitionStingerPath) {
+          const sp = path.resolve(prevClip.transitionStingerPath);
+          if (!fs.existsSync(sp)) throw new Error(`Transition stinger not found: ${sp}`);
+          const sMeta = await probeHasAudio(ffprobe, sp);
+          const sDur = Math.max(0.2, sMeta.durationSec || prevClip.transitionDurationSec || 0.85);
+          const stStart = Math.max(0, cutCenter - sDur * prevClip.transitionCutPoint);
+          autoStingerOverlays.push({
+            path: sp,
+            startSec: stStart,
+            endSec: stStart + sDur,
+            x: 0,
+            y: 0,
+            width,
+            height,
+          });
+        }
+
+        const defaultSfx: SfxPreset = cinema?.defaultSfx ?? (trans === 'pixelize' ? 'glitch' : 'whoosh');
+        await scheduleTransitionSfx(prevClip.transitionSfx, defaultSfx, cutCenter, trDur, prevClip.transitionSfxVolume);
 
         vPrev = vOut;
         aPrev = aOut;
-        accDur = accDur + renderedClips[i].durationSec - trDur;
+        accDur = accDur + nextClip.durationSec - trDur;
       }
 
       args.push(
         '-filter_complex', fc.join(';'),
         '-map', '[vjoin]', '-map', '[ajoin]',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '18',
-        '-c:a', 'aac', '-b:a', '192k',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '18', '-video_track_timescale', '90000',
+        '-c:a', 'aac', '-ar', '48000', '-b:a', '192k',
         joinedPath
       );
       const r = await runCommand(ffmpeg, args, 240_000);
       if (r.code !== 0) throw new Error(`Transition join failed: ${r.stderr.slice(-900)}`);
+    } else {
+      // Full broadcast pairwise joiner — supports Luma Mattes (maskedmerge), J-cuts, L-cuts, Stingers & xfade freely!
+      let currentPath = renderedClips[0].path;
+      let currentDur = renderedClips[0].durationSec;
+
+      for (let i = 1; i < renderedClips.length; i++) {
+        const prevClip = renderedClips[i - 1];
+        const nextClip = renderedClips[i];
+        const stepOut = i === renderedClips.length - 1 ? joinedPath : path.join(tmpDir, `pair-${i}.mp4`);
+        const hasMatte = Boolean(prevClip.transitionMattePath);
+        const hasStinger = Boolean(prevClip.transitionStingerPath);
+        const trans = hasMatte ? 'luma_matte' : hasStinger ? 'stinger' : prevClip.transitionOut;
+        const cinema = CINEMA_TRANSITION_MAP[trans];
+        const jSec = prevClip.jCutSec > 0.05 ? Math.min(prevClip.jCutSec, currentDur * 0.4, nextClip.durationSec * 0.4) : 0;
+        const lSec = jSec === 0 && prevClip.lCutSec > 0.05 ? Math.min(prevClip.lCutSec, currentDur * 0.4, nextClip.durationSec * 0.4) : 0;
+
+        let trDur =
+          trans === 'none' || trans === 'stinger'
+            ? 0.04
+            : Math.min(prevClip.transitionDurationSec, (currentDur - lSec) * 0.45, (nextClip.durationSec - jSec) * 0.45);
+        trDur = Math.max(0.04, trDur);
+
+        const aVisDur = Math.max(0.15, currentDur - lSec);
+        const bVisStart = jSec;
+        const bVisDur = Math.max(0.15, nextClip.durationSec - bVisStart);
+        const offset = Math.max(0, aVisDur - trDur);
+        const cutCenter = offset + trDur * 0.5;
+        const expectedOutDur = aVisDur + bVisDur - trDur;
+
+        const pairArgs: string[] = ['-y', '-i', currentPath, '-i', nextClip.path];
+        const fc: string[] = [];
+
+        if (hasMatte && prevClip.transitionMattePath) {
+          const mp = path.resolve(prevClip.transitionMattePath);
+          if (!fs.existsSync(mp)) throw new Error(`Transition luma matte not found: ${mp}`);
+          const matteMeta = await probeHasAudio(ffprobe, mp);
+          const matteDur = Math.min(
+            matteMeta.durationSec || prevClip.transitionDurationSec || 0.75,
+            aVisDur * 0.45,
+            bVisDur * 0.45
+          );
+          trDur = Math.max(0.15, matteDur);
+          const mOffset = Math.max(0, aVisDur - trDur);
+          pairArgs.push('-i', mp);
+          fc.push(
+            `[0:v]settb=AVTB,fps=${fps},format=yuv420p,split=2[va1][va2]`,
+            `[1:v]settb=AVTB,fps=${fps},format=yuv420p,trim=start=${bVisStart.toFixed(3)},setpts=PTS-STARTPTS,split=2[vb1][vb2]`,
+            `[va1]trim=0:${mOffset.toFixed(3)},setpts=PTS-STARTPTS[vhead]`,
+            `[va2]trim=${mOffset.toFixed(3)}:${aVisDur.toFixed(3)},setpts=PTS-STARTPTS,format=gbrp[vatail]`,
+            `[vb1]trim=0:${trDur.toFixed(3)},setpts=PTS-STARTPTS,format=gbrp[vbhead]`,
+            `[vb2]trim=${trDur.toFixed(3)},setpts=PTS-STARTPTS[vtail]`,
+            `[2:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},fps=${fps},setpts=(PTS-STARTPTS)*${(trDur / Math.max(0.1, matteMeta.durationSec || trDur)).toFixed(4)},trim=0:${trDur.toFixed(3)},setpts=PTS-STARTPTS,format=gray,format=gbrp[vmask]`,
+            `[vatail][vbhead][vmask]maskedmerge,format=yuv420p[vmid]`,
+            mOffset > 0.04
+              ? `[vhead][vmid][vtail]concat=n=3:v=1:a=0,format=yuv420p[vout]`
+              : `[vmid][vtail]concat=n=2:v=1:a=0,format=yuv420p[vout]`
+          );
+        } else {
+          let xfadeExpr = 'transition=fade';
+          if (trans === 'custom_xfade' && prevClip.transitionXfadeExpr?.trim()) {
+            const safeExpr = prevClip.transitionXfadeExpr.trim().replace(/[;|\r\n`']/g, '');
+            xfadeExpr = `transition=custom:expr='${safeExpr}'`;
+          } else if (cinema) {
+            xfadeExpr = `transition=${cinema.xfade}`;
+          } else if (NATIVE_XFADE_SET.has(trans)) {
+            xfadeExpr = `transition=${trans}`;
+          }
+          fc.push(
+            `[0:v]settb=AVTB,fps=${fps},format=yuv420p,trim=0:${aVisDur.toFixed(3)},setpts=PTS-STARTPTS[va]`,
+            `[1:v]settb=AVTB,fps=${fps},format=yuv420p,trim=start=${bVisStart.toFixed(3)},setpts=PTS-STARTPTS[vb]`,
+            `[va][vb]xfade=${xfadeExpr}:duration=${trDur.toFixed(3)}:offset=${offset.toFixed(3)}[vout]`
+          );
+        }
+
+        // Audio join: lip-sync-accurate J-cut / L-cut overlap OR smooth qsin acrossfade!
+        if (jSec > 0.05) {
+          const bDelayMs = Math.max(0, Math.round((aVisDur - trDur - jSec) * 1000));
+          fc.push(
+            `[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,afade=t=out:st=${Math.max(0, currentDur - 0.18).toFixed(3)}:d=0.18[aa]`,
+            `[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d=0.12,adelay=${bDelayMs}|${bDelayMs}[ab]`,
+            `[aa][ab]amix=inputs=2:duration=longest:normalize=0,atrim=0:${expectedOutDur.toFixed(3)},asetpts=PTS-STARTPTS[aout]`
+          );
+        } else if (lSec > 0.05) {
+          const bDelayMs = Math.max(0, Math.round((aVisDur - trDur) * 1000));
+          fc.push(
+            `[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,afade=t=out:st=${Math.max(0, aVisDur - 0.05).toFixed(3)}:d=${(lSec + 0.05).toFixed(3)}[aa]`,
+            `[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d=0.15,adelay=${bDelayMs}|${bDelayMs}[ab]`,
+            `[aa][ab]amix=inputs=2:duration=longest:normalize=0,atrim=0:${expectedOutDur.toFixed(3)},asetpts=PTS-STARTPTS[aout]`
+          );
+        } else {
+          fc.push(`[0:a][1:a]acrossfade=d=${trDur.toFixed(3)}:c1=${audioCurve}:c2=${audioCurve}[aout]`);
+        }
+
+        pairArgs.push(
+          '-filter_complex', fc.join(';'),
+          '-map', '[vout]', '-map', '[aout]',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '18', '-video_track_timescale', '90000',
+          '-c:a', 'aac', '-ar', '48000', '-b:a', '192k',
+          stepOut
+        );
+        const pr = await runCommand(ffmpeg, pairArgs, 240_000);
+        if (pr.code !== 0) throw new Error(`Pairwise transition join ${i} failed: ${pr.stderr.slice(-900)}`);
+
+        if (cinema?.vfxType) {
+          const half = Math.max(0.08, trDur * 0.55);
+          autoTransitionVfx.push({
+            type: cinema.vfxType,
+            startSec: Math.max(0, cutCenter - half),
+            endSec: cutCenter + half,
+            intensity: cinema.vfxIntensity ?? 1.2,
+          });
+        }
+        if (hasStinger && prevClip.transitionStingerPath) {
+          const sp = path.resolve(prevClip.transitionStingerPath);
+          if (!fs.existsSync(sp)) throw new Error(`Transition stinger not found: ${sp}`);
+          const sMeta = await probeHasAudio(ffprobe, sp);
+          const sDur = Math.max(0.2, sMeta.durationSec || prevClip.transitionDurationSec || 0.85);
+          const stStart = Math.max(0, cutCenter - sDur * prevClip.transitionCutPoint);
+          autoStingerOverlays.push({
+            path: sp,
+            startSec: stStart,
+            endSec: stStart + sDur,
+            x: 0,
+            y: 0,
+            width,
+            height,
+          });
+        }
+        const defaultSfx: SfxPreset = cinema?.defaultSfx ?? (hasMatte ? 'whoosh' : 'swipe_fast');
+        await scheduleTransitionSfx(prevClip.transitionSfx, defaultSfx, cutCenter, trDur, prevClip.transitionSfxVolume);
+
+        const nextMeta = await probeHasAudio(ffprobe, stepOut);
+        currentPath = stepOut;
+        currentDur = nextMeta.durationSec || expectedOutDur;
+      }
     }
 
     const joinedMeta = await probeHasAudio(ffprobe, joinedPath);
@@ -699,12 +1073,13 @@ export async function editVideo(input: EditVideoInput): Promise<{
       }
     }
 
-    // 4. Build final mixed audio track (original + voiceover + ducked music + SFX cues + LUFS normalize)
+    // 4. Build final mixed audio track (original + voiceover + ducked music + SFX cues + auto transition SFX + LUFS normalize)
+    const allSfxEvents: SfxCue[] = [...(input.sfxEvents ?? []), ...autoTransitionSfx];
     let finalAudioPath: string | undefined;
     const needsCustomAudio = Boolean(
       input.voiceoverPath ||
         input.musicPath ||
-        (input.sfxEvents && input.sfxEvents.length > 0) ||
+        allSfxEvents.length > 0 ||
         input.normalizeAudio
     );
 
@@ -726,7 +1101,7 @@ export async function editVideo(input: EditVideoInput): Promise<{
           fadeOutSec: 1.4,
         });
       }
-      for (const sfx of input.sfxEvents ?? []) {
+      for (const sfx of allSfxEvents) {
         tracks.push({ path: sfx.path, role: 'sfx', startSec: sfx.atSec, volume: sfx.volume ?? 0.85 });
       }
       const mixed = await mixAudioTracks({
@@ -750,7 +1125,7 @@ export async function editVideo(input: EditVideoInput): Promise<{
       );
     }
 
-    // 6. Final compositing pass: color grade + timed VFX + overlays/PiP + progress bar + waveform + ASS captions
+    // 6. Final compositing pass: color grade + timed VFX + overlays/PiP/stingers + progress bar + waveform + ASS captions
     const finalArgs: string[] = ['-y', '-i', joinedPath];
     let audioInputIdx = 0;
     if (finalAudioPath) {
@@ -758,9 +1133,10 @@ export async function editVideo(input: EditVideoInput): Promise<{
       audioInputIdx = 1;
     }
 
+    const allOverlays: TimelineOverlay[] = [...(input.overlays ?? []), ...autoStingerOverlays];
     const overlayInputs: Array<{ idx: number; ov: TimelineOverlay; isImage: boolean }> = [];
     let nextInputIdx = finalAudioPath ? 2 : 1;
-    for (const ov of input.overlays ?? []) {
+    for (const ov of allOverlays) {
       const p = path.resolve(ov.path);
       if (!fs.existsSync(p)) throw new Error(`Overlay not found: ${p}`);
       const ovExt = path.extname(p).toLowerCase();
@@ -780,8 +1156,8 @@ export async function editVideo(input: EditVideoInput): Promise<{
       overlayInputs.push({ idx: nextInputIdx++, ov, isImage });
     }
 
-    // Expand optional autoBeatSync into real timed VFX punches synced to detected beats/drops!
-    const combinedVfxEvents: TimedVfxEvent[] = [...(input.vfxEvents ?? [])];
+    // Expand optional autoBeatSync + cinema transition VFX bursts into timed VFX list!
+    const combinedVfxEvents: TimedVfxEvent[] = [...(input.vfxEvents ?? []), ...autoTransitionVfx];
     if (input.autoBeatSync) {
       const beatSource = input.autoBeatSync.audioPath || input.musicPath;
       if (beatSource && fs.existsSync(path.resolve(beatSource))) {
@@ -991,7 +1367,8 @@ export async function editVideo(input: EditVideoInput): Promise<{
       '-map', finalAudioMap,
     ];
     const tailArgs = [
-      '-c:a', 'aac', '-b:a', '192k',
+      ...buildRec709ColorArgs(),
+      '-c:a', 'aac', '-ar', '48000', '-b:a', '192k',
       '-shortest',
       '-movflags', '+faststart',
       outputPath,
